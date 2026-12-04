@@ -16,7 +16,10 @@ import { useAdminAuth } from '@/context/AdminAuthContext';
 import { useToast } from '@/components/Toast';
 import { sanitizeEmail, checkRateLimit, resetRateLimit } from '@/lib/security';
 import { supabase } from '@/lib/supabase';
-import { validateForgotPasswordEmail } from '@/lib/adminPasswordReset';
+import {
+  formatPasswordResetRequestError,
+  validateForgotPasswordEmail,
+} from '@/lib/adminPasswordReset';
 
 export default function AdminLoginPage() {
   const { login } = useAdminAuth();
@@ -31,17 +34,20 @@ export default function AdminLoginPage() {
   const [resetEmail, setResetEmail] = useState('');
   const [resetLoading, setResetLoading] = useState(false);
   const [resetSent, setResetSent] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const openForgotPassword = () => {
     const prefill = email.trim() ? sanitizeEmail(email) : '';
     setResetEmail(prefill);
     setResetSent(false);
+    setResetError(null);
     setMode('forgot');
   };
 
   const backToLogin = () => {
     setMode('login');
     setResetSent(false);
+    setResetError(null);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -73,18 +79,21 @@ export default function AdminLoginPage() {
 
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setResetError(null);
+
     const validation = validateForgotPasswordEmail(resetEmail);
     if (!validation.valid) {
-      push(validation.error ?? 'Enter a valid admin email address.', 'error');
+      const msg = validation.error ?? 'Enter a valid admin email address.';
+      setResetError(msg);
+      push(msg, 'error');
       return;
     }
 
     const rateCheck = checkRateLimit('admin:password-reset', 5, 60);
     if (!rateCheck.allowed) {
-      push(
-        `Too many password reset attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
-        'error'
-      );
+      const msg = `Too many password reset attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`;
+      setResetError(msg);
+      push(msg, 'error');
       return;
     }
 
@@ -94,13 +103,17 @@ export default function AdminLoginPage() {
         redirectTo: `${window.location.origin}/admin/reset-password`,
       });
       if (error) {
-        push(error.message || 'Could not send password reset link', 'error');
+        const msg = formatPasswordResetRequestError(error);
+        setResetError(msg);
+        push(msg, 'error');
         return;
       }
       setResetSent(true);
       push('Password reset link sent to your email. Please check your inbox.', 'success');
     } catch (err) {
-      push(err instanceof Error ? err.message : 'Could not send password reset link', 'error');
+      const msg = formatPasswordResetRequestError(err);
+      setResetError(msg);
+      push(msg, 'error');
     } finally {
       setResetLoading(false);
     }
@@ -302,6 +315,15 @@ export default function AdminLoginPage() {
                 </div>
               ) : (
                 <form onSubmit={handleForgotSubmit} className="mt-8 space-y-5">
+                  {resetError && (
+                    <div
+                      role="alert"
+                      className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700"
+                    >
+                      {resetError}
+                    </div>
+                  )}
+
                   <div>
                     <label
                       htmlFor="admin-reset-email"
@@ -315,7 +337,10 @@ export default function AdminLoginPage() {
                         id="admin-reset-email"
                         type="email"
                         value={resetEmail}
-                        onChange={(e) => setResetEmail(e.target.value)}
+                        onChange={(e) => {
+                          setResetEmail(e.target.value);
+                          if (resetError) setResetError(null);
+                        }}
                         placeholder="admin@company.com"
                         autoComplete="email"
                         className="w-full rounded-2xl border-2 border-slate-200 bg-white pl-11 pr-4 py-3.5 text-sm outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 transition-colors"

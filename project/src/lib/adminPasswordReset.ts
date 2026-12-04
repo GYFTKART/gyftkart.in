@@ -2,6 +2,60 @@ import { sanitizeEmail } from './security.ts';
 
 export const MIN_ADMIN_PASSWORD_LENGTH = 8;
 export const ADMIN_SESSION_STORAGE_KEY = 'gyftkart_admin_session';
+export const PASSWORD_RESET_RATE_LIMIT_ERROR =
+  'Too many reset requests. Please wait 1 hour before trying again.';
+
+export interface PasswordResetErrorLike {
+  status?: number | string | null;
+  code?: string | null;
+  message?: string | null;
+  name?: string | null;
+}
+
+const RATE_LIMIT_MESSAGE_RE =
+  /(?:rate[\s_-]*limit|too many requests|email rate limit exceeded|over_email_send_rate_limit|\b429\b)/i;
+const RATE_LIMIT_CODE_RE =
+  /(?:over_email_send_rate_limit|rate[\s_-]*limit|too_many_requests)/i;
+
+export function formatPasswordResetRequestError(
+  error: unknown,
+  fallback = 'Could not send password reset link. Please try again.'
+): string {
+  if (typeof error === 'string') {
+    const trimmed = error.trim();
+    if (!trimmed) return fallback;
+    if (RATE_LIMIT_MESSAGE_RE.test(trimmed)) {
+      return PASSWORD_RESET_RATE_LIMIT_ERROR;
+    }
+    return trimmed;
+  }
+
+  if (error && typeof error === 'object') {
+    const errObj = error as PasswordResetErrorLike;
+    const statusNum =
+      typeof errObj.status === 'number'
+        ? errObj.status
+        : typeof errObj.status === 'string' && errObj.status.trim() !== ''
+          ? Number(errObj.status)
+          : NaN;
+    const code = typeof errObj.code === 'string' ? errObj.code.trim() : '';
+    const message = typeof errObj.message === 'string' ? errObj.message.trim() : '';
+
+    if (
+      statusNum === 429 ||
+      RATE_LIMIT_CODE_RE.test(code) ||
+      RATE_LIMIT_MESSAGE_RE.test(message)
+    ) {
+      return PASSWORD_RESET_RATE_LIMIT_ERROR;
+    }
+
+    if (message) {
+      return message;
+    }
+  }
+
+  return fallback;
+}
 
 export interface RecoveryUrlParams {
   error: string | null;

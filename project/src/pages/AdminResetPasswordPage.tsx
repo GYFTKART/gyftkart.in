@@ -15,6 +15,7 @@ import { supabase } from '@/lib/supabase';
 import { useToast } from '@/components/Toast';
 import {
   clearCachedAdminSession,
+  formatPasswordResetRequestError,
   MIN_ADMIN_PASSWORD_LENGTH,
   parseRecoveryParams,
   resolveRecoverySession,
@@ -140,7 +141,10 @@ export default function AdminResetPasswordPage() {
     try {
       const { error } = await supabase.auth.updateUser({ password: newPassword });
       if (error) {
-        const msg = error.message || 'Could not update password. Please request a new reset link.';
+        const msg = formatPasswordResetRequestError(
+          error,
+          'Could not update password. Please request a new reset link.'
+        );
         setFormError(msg);
         push(msg, 'error');
         return;
@@ -159,7 +163,7 @@ export default function AdminResetPasswordPage() {
         navigate('/admin', { replace: true });
       }, 1500);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unexpected error updating password.';
+      const msg = formatPasswordResetRequestError(err, 'Unexpected error updating password.');
       setFormError(msg);
       push(msg, 'error');
     } finally {

@@ -5,7 +5,9 @@ import {
   clearCachedAdminSession,
   executeAdminPasswordChange,
   formatCurrentPasswordError,
+  formatPasswordResetRequestError,
   formatRecoveryLinkError,
+  PASSWORD_RESET_RATE_LIMIT_ERROR,
   parseRecoveryParams,
   resolveRecoverySession,
   validateChangePassword,
@@ -390,4 +392,52 @@ test('executeAdminPasswordChange updates password and syncs latest session token
   assert.equal(synced.length, 2);
   assert.equal(synced[1].access_token, 'final_atk');
   assert.equal(synced[1].refresh_token, 'final_rtk');
+});
+
+test('formatPasswordResetRequestError returns exact 1-hour message for 429 and rate-limit errors', () => {
+  const expected = 'Too many reset requests. Please wait 1 hour before trying again.';
+  assert.equal(PASSWORD_RESET_RATE_LIMIT_ERROR, expected);
+
+  assert.equal(
+    formatPasswordResetRequestError({ status: 429, message: 'Email rate limit exceeded' }),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError({ status: '429', message: 'Request failed' }),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError({ code: 'over_email_send_rate_limit', message: 'Limit reached' }),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError({ message: 'Too many requests' }),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError({ message: 'For security purposes, you can only request this after 60 seconds (rate limit).' }),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError(new Error('HTTP 429: email rate limit exceeded')),
+    expected
+  );
+  assert.equal(
+    formatPasswordResetRequestError('over_email_send_rate_limit'),
+    expected
+  );
+
+  // Non-rate-limit errors preserve original message or fallback
+  assert.equal(
+    formatPasswordResetRequestError({ status: 400, message: 'Unable to validate email address' }),
+    'Unable to validate email address'
+  );
+  assert.equal(
+    formatPasswordResetRequestError(null, 'Custom fallback'),
+    'Custom fallback'
+  );
+  assert.equal(
+    formatPasswordResetRequestError({ status: 500, message: '' }),
+    'Could not send password reset link. Please try again.'
+  );
 });
