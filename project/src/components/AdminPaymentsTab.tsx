@@ -8,6 +8,7 @@ import {
   Eye,
   FileText,
   Loader2,
+  Phone,
   RefreshCw,
   RotateCcw,
   Search,
@@ -24,11 +25,18 @@ import {
   applyRejectResultToSessions,
   applyReopenResultToSessions,
   applyRevertResultToSessions,
+  buyerOf,
   computeUpiDailyStats,
+  extractProfilePhone,
+  filterProofBearingSessions,
+  formatCustomerPhone,
   hasSessionProofPath,
   isJwtUsable,
   isProofBearingSession,
+  matchesSessionSearch,
+  mergeProfilePhonesIntoSessions,
   reconcileReloadedSessions,
+  type ProfilePhoneRow,
   type ReloadSessionsOutcome,
   type UpiPaymentSession,
 } from '@/lib/upiDirectAdminState';
@@ -112,10 +120,6 @@ const csvCell = (v: unknown) => {
   const flat = String(v ?? '').replace(/\r?\n|\r/g, ' ').trim();
   return `"${flat.replace(/"/g, '""')}"`;
 };
-
-function buyerOf(b: UpSession['buyer']) {
-  return { name: b?.name ?? '', email: b?.email ?? '' };
-}
 
 type ItemView = { label: string; size: string };
 
@@ -293,7 +297,7 @@ export default function AdminPaymentsTab() {
   const handleOpenInvoice = (s: UpSession) => {
     const amountRs = Number(s.amount_paise) / 100;
     const invItems = extractInvoiceItems(s.items, amountRs);
-    const buyer = buyerOf(s.buyer);
+    const buyer = buyerOf(s);
     const invData: InvoiceData = {
       invoiceNumber: `INV-${displayRef(s)}`,
       orderId: displayRef(s),
@@ -570,9 +574,51 @@ export default function AdminPaymentsTab() {
             error: 'Load failed: unexpected response format.',
           };
         } else {
+          const rawRows = res.data as UpSession[];
+          const proofBearing = filterProofBearingSessions(rawRows);
+          const uniqueUserIds = Array.from(
+            new Set(proofBearing.map((s) => (s.user_id ?? '').trim()).filter(Boolean))
+          );
+          const profilePhoneMap: Record<string, string> = {};
+          const lookedUpUserIds = new Set<string>();
+
+          if (uniqueUserIds.length > 0) {
+            const PROFILE_BATCH_SIZE = 50;
+            for (let i = 0; i < uniqueUserIds.length; i += PROFILE_BATCH_SIZE) {
+              const chunk = uniqueUserIds.slice(i, i + PROFILE_BATCH_SIZE);
+              const inList = chunk.map((id) => encodeURIComponent(id)).join(',');
+              try {
+                const pRes = await restRequest(
+                  `profiles?select=id,phone,contact_phone&id=in.(${inList})`,
+                  { method: 'GET' }
+                );
+                if (pRes.ok && Array.isArray(pRes.data)) {
+                  for (const id of chunk) {
+                    lookedUpUserIds.add(id);
+                  }
+                  for (const row of pRes.data as ProfilePhoneRow[]) {
+                    const pid = typeof row.id === 'string' ? row.id.trim() : '';
+                    if (!pid) continue;
+                    const phone = extractProfilePhone(row);
+                    if (phone) {
+                      profilePhoneMap[pid] = phone;
+                    }
+                  }
+                } else {
+                  console.warn(
+                    'Profile phone lookup failed (sessions will still render):',
+                    pRes.errorMessage || `HTTP ${pRes.status}`
+                  );
+                }
+              } catch (profileErr) {
+                console.warn('Profile phone lookup error:', profileErr);
+              }
+            }
+          }
+
           outcome = {
             ok: true,
-            rows: res.data as UpSession[],
+            rows: mergeProfilePhonesIntoSessions(rawRows, profilePhoneMap, lookedUpUserIds),
             authenticated: true,
             preserveNonEmptyOnEmpty: isPostAction,
           };
@@ -1457,15 +1503,7 @@ export default function AdminPaymentsTab() {
       if (!inStatusMatch(s)) return false;
       if (!inDateRange(s.created_at)) return false;
       if (!q) return true;
-      const buyer = buyerOf(s.buyer);
-      return (
-        s.order_id.toLowerCase().includes(q) ||
-        s.user_id.toLowerCase().includes(q) ||
-        (s.customer_utr ?? '').toLowerCase().includes(q) ||
-        s.bank_ref?.toLowerCase().includes(q) ||
-        buyer.name.toLowerCase().includes(q) ||
-        buyer.email.toLowerCase().includes(q)
-      );
+      return matchesSessionSearch(s, q);
     });
   }, [sessions, search, inStatusMatch, inDateRange]);
 
@@ -1719,9 +1757,24 @@ export default function AdminPaymentsTab() {
   }, [currentPage, pageCount]);
 
   const exportCsv = () => {
-    const header = ['created_at', 'order_id', 'payment_session_id', 'status', 'category', 'amount_rupees', 'buyer_name', 'buyer_email', 'user_id', 'customer_utr', 'verified_utr', 'admin_remark', 'completed_at'];
+    const header = [
+      'created_at',
+      'order_id',
+      'payment_session_id',
+      'status',
+      'category',
+      'amount_rupees',
+      'buyer_name',
+      'buyer_email',
+      'buyer_phone',
+      'user_id',
+      'customer_utr',
+      'verified_utr',
+      'admin_remark',
+      'completed_at',
+    ];
     const rows = filtered.map((s) => {
-      const buyer = buyerOf(s.buyer);
+      const buyer = buyerOf(s);
       return [
         s.created_at,
         s.order_id,
@@ -1731,6 +1784,7 @@ export default function AdminPaymentsTab() {
         (Number(s.amount_paise) / 100).toFixed(2),
         buyer.name,
         buyer.email,
+        formatCustomerPhone(buyer.phone),
         s.user_id,
         s.customer_utr ?? '',
         s.bank_ref ?? '',
@@ -1867,7 +1921,7 @@ export default function AdminPaymentsTab() {
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Search order id, UTR, customer name/email, user id…"
+            placeholder="Search order id, UTR, customer name/email/mobile/user id…"
             className="w-full rounded-lg border border-slate-200 py-2 pl-9 pr-3 text-xs outline-none focus:border-slate-400"
           />
         </div>
@@ -2044,7 +2098,8 @@ export default function AdminPaymentsTab() {
               </thead>
               <tbody>
                 {visible.map((s, index) => {
-                  const buyer = buyerOf(s.buyer);
+                  const buyer = buyerOf(s);
+                  const formattedPhone = formatCustomerPhone(buyer.phone);
                   const items = itemsOf(s);
                   const displayIndex = filtered.length - ((currentPage - 1) * pageSize + index);
                   return (
@@ -2065,11 +2120,19 @@ export default function AdminPaymentsTab() {
                       </td>
                       <td className="w-[18%] px-3 py-3">
                         {buyer.name ? (
-                          <p className="truncate font-semibold text-slate-600">{buyer.name}</p>
+                          <p className="truncate font-semibold text-slate-600" title={buyer.name}>{buyer.name}</p>
                         ) : (
                           <p className="truncate font-semibold text-slate-400">Unnamed customer</p>
                         )}
                         <p className="break-all text-[11px] text-slate-500">{buyer.email || '—'}</p>
+                        {formattedPhone ? (
+                          <p className="mt-0.5 flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                            <Phone className="h-3 w-3 shrink-0 text-slate-400" />
+                            <span className="truncate font-mono" title={formattedPhone}>{formattedPhone}</span>
+                          </p>
+                        ) : (
+                          <p className="mt-0.5 text-[11px] text-slate-400">No mobile</p>
+                        )}
                       </td>
                       <td className="w-[22%] px-3 py-3">
                         <p className="truncate font-bold text-slate-900" title={displayRef(s)}>{displayRef(s)}</p>
@@ -2365,7 +2428,7 @@ export default function AdminPaymentsTab() {
             <div className="mt-3 space-y-1 rounded-xl bg-slate-50 p-3 text-xs">
               <p className="flex justify-between gap-3">
                 <span className="font-semibold text-slate-500">Customer name</span>
-                <span className="text-right text-slate-900">{buyerOf(confirmTarget.buyer).name || 'Unnamed customer'}</span>
+                <span className="text-right text-slate-900">{buyerOf(confirmTarget).name || 'Unnamed customer'}</span>
               </p>
               <p className="flex justify-between gap-3">
                 <span className="font-semibold text-slate-500">UTR number</span>
@@ -2570,11 +2633,11 @@ export default function AdminPaymentsTab() {
                   {revertTarget.category === 'TOPUP' ? 'Wallet Top-up' : 'Voucher Purchase'}
                 </span>
               </div>
-              {buyerOf(revertTarget.buyer).email && (
+              {buyerOf(revertTarget).email && (
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">Customer:</span>
                   <span className="font-medium text-slate-700 truncate max-w-[200px]">
-                    {buyerOf(revertTarget.buyer).email}
+                    {buyerOf(revertTarget).email}
                   </span>
                 </div>
               )}
@@ -2696,7 +2759,7 @@ export default function AdminPaymentsTab() {
               <div className="flex items-center justify-between">
                 <span className="text-slate-500">Customer:</span>
                 <span className="font-medium text-slate-700 truncate max-w-[200px]">
-                  {buyerOf(reopenTarget.buyer).email || reopenTarget.user_id}
+                  {buyerOf(reopenTarget).email || reopenTarget.user_id}
                 </span>
               </div>
               <div className="flex items-center justify-between">

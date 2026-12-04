@@ -8,12 +8,19 @@ import {
   applyRejectResultToSessions,
   applyReopenResultToSessions,
   applyRevertResultToSessions,
+  buyerOf,
   computeUpiDailyStats,
+  extractProfilePhone,
+  formatCustomerPhone,
   formatRevertRemark,
   hasSessionProofPath,
   isJwtUsable,
   isProofBearingSession,
+  matchesPhoneSearch,
+  matchesSessionSearch,
+  mergeProfilePhonesIntoSessions,
   reconcileReloadedSessions,
+  resolveCustomerPhone,
 } from '../upiDirectAdminState.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -361,4 +368,140 @@ test('hasSessionProofPath and REVERTED transitions (confirm & reject) behave cle
   assert.match(manualConfirmSource, /ignoreExpiryForProof:\s*true/);
   assert.match(rejectSource, /'REVERTED'/);
   assert.match(rejectSource, /bank_ref:\s*null/);
+});
+
+test('extractProfilePhone, resolveCustomerPhone, buyerOf, and formatCustomerPhone resolve profiles and buyer fallbacks', () => {
+  assert.equal(extractProfilePhone({ id: 'u1', phone: ' 9820154321 ', contact_phone: '9811111111' }), '9820154321');
+  assert.equal(extractProfilePhone({ id: 'u2', phone: null, contact_phone: '9811111111' }), '9811111111');
+  assert.equal(extractProfilePhone({ id: 'u3', phone: '  ', contact_phone: null }), '');
+
+  const sessFromProfile = makeSession({ user_id: 'u-prof', buyer: { name: 'Riya', email: 'riya@example.com' } });
+  const profileMap = { 'u-prof': '9820154321' };
+  assert.equal(resolveCustomerPhone(sessFromProfile, profileMap), '9820154321');
+  assert.deepEqual(buyerOf(sessFromProfile, profileMap), {
+    name: 'Riya',
+    email: 'riya@example.com',
+    phone: '9820154321',
+  });
+
+  const sessBuyerPhone = makeSession({
+    user_id: 'u-none',
+    buyer: { name: 'Kabir', email: 'kabir@example.com', phone: '+91 98765 43210' },
+  });
+  assert.equal(resolveCustomerPhone(sessBuyerPhone, profileMap), '+91 98765 43210');
+
+  const sessBuyerMobile = makeSession({
+    user_id: 'u-none',
+    buyer: { name: 'Meera', email: 'meera@example.com', mobile: '09123456789' },
+  });
+  assert.equal(resolveCustomerPhone(sessBuyerMobile, new Map()), '09123456789');
+
+  assert.equal(formatCustomerPhone('9820154321'), '+91 9820154321');
+  assert.equal(formatCustomerPhone('+91 98201 54321'), '+91 9820154321');
+  assert.equal(formatCustomerPhone('09820154321'), '+91 9820154321');
+  assert.equal(formatCustomerPhone('00919820154321'), '+91 9820154321');
+  assert.equal(formatCustomerPhone('+1 415-555-0199'), '+1 415-555-0199');
+  assert.equal(formatCustomerPhone(null), '');
+});
+
+test('mergeProfilePhonesIntoSessions and deterministic state updates preserve customer_phone', () => {
+  const rawRows = [
+    makeSession({ id: 's-1', user_id: 'u-1', status: 'PENDING_VERIFICATION' }),
+    makeSession({ id: 's-2', user_id: 'u-2', status: 'SUCCESS' }),
+    makeSession({ id: 's-3', user_id: 'u-3', status: 'REJECTED' }),
+  ];
+
+  const merged = mergeProfilePhonesIntoSessions(
+    rawRows,
+    { 'u-1': '9820154321' },
+    new Set(['u-1', 'u-2'])
+  );
+  assert.equal(merged[0].customer_phone, '9820154321');
+  assert.equal(merged[1].customer_phone, null);
+  assert.equal(merged[2].customer_phone, undefined);
+
+  // Confirm, reject, reopen, revert preserve customer_phone even if returned session omits/nulls it
+  const confirmed = applyConfirmResultToSessions(merged, merged[0], {
+    session: { id: 's-1', status: 'SUCCESS', customer_phone: null },
+    bankRef: 'UTR999',
+  });
+  assert.equal(confirmed[0].customer_phone, '9820154321');
+
+  const reverted = applyRevertResultToSessions(confirmed, confirmed[0], {
+    session: { id: 's-1', status: 'REVERTED' },
+    reason: 'Mismatch',
+  });
+  assert.equal(reverted[0].customer_phone, '9820154321');
+
+  const rejected = applyRejectResultToSessions(merged, merged[0], {
+    session: { id: 's-1', status: 'REJECTED' },
+    remark: 'Bad UTR',
+  });
+  assert.equal(rejected[0].customer_phone, '9820154321');
+
+  const reopened = applyReopenResultToSessions(rejected, rejected[0], {
+    session: { id: 's-1', status: 'CONFIRMED' },
+    note: 'Verified',
+  });
+  assert.equal(reopened[0].customer_phone, '9820154321');
+
+  // Reload without customer_phone (e.g. transient profiles lookup failure) preserves previous phone
+  const reloadedWithoutProfiles = reconcileReloadedSessions(merged, {
+    ok: true,
+    authenticated: true,
+    rows: [makeSession({ id: 's-1', user_id: 'u-1', status: 'SUCCESS' })],
+  });
+  assert.equal(reloadedWithoutProfiles.sessions[0].customer_phone, '9820154321');
+
+  // Reload with fresh profiles phone overrides cleanly
+  const reloadedWithFreshProfiles = reconcileReloadedSessions(merged, {
+    ok: true,
+    authenticated: true,
+    rows: [makeSession({ id: 's-1', user_id: 'u-1', status: 'SUCCESS', customer_phone: '9899999999' })],
+  });
+  assert.equal(reloadedWithFreshProfiles.sessions[0].customer_phone, '9899999999');
+});
+
+test('matchesPhoneSearch and matchesSessionSearch match normalized/spaced/+91 queries without false positives', () => {
+  assert.equal(matchesPhoneSearch('9820154321', '9820154321'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '+91 9820154321'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '+919820154321'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '98201 54321'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '09820154321'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '0091 9820'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '+91 9820'), true);
+  assert.equal(matchesPhoneSearch('9820154321', '54321'), true);
+
+  // Guard against false positives
+  assert.equal(matchesPhoneSearch('9820123456', '9123'), false);
+  assert.equal(matchesPhoneSearch('9820154321', 'asha98'), false);
+  assert.equal(matchesPhoneSearch('9820154321', 'ORD-9820'), false);
+  assert.equal(matchesPhoneSearch(null, '9820'), false);
+
+  const sessionWithProfilePhone = makeSession({
+    order_id: 'ORD-5555',
+    customer_phone: '9820154321',
+  });
+  assert.equal(matchesSessionSearch(sessionWithProfilePhone, '+91 98201 54321'), true);
+  assert.equal(matchesSessionSearch(sessionWithProfilePhone, '9820154321'), true);
+  assert.equal(matchesSessionSearch(sessionWithProfilePhone, '9999999999'), false);
+
+  const sessionWithBuyerMobile = makeSession({
+    order_id: 'ORD-7777',
+    buyer: { name: 'Dev', email: 'dev@example.com', mobile: '9123456789' },
+  });
+  assert.equal(matchesSessionSearch(sessionWithBuyerMobile, '+91 91234 56789'), true);
+});
+
+test('AdminPaymentsTab.tsx batch-fetches profiles phones, displays mobile column line, searches mobile, and exports buyer_phone CSV', () => {
+  const tabSource = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src', 'components', 'AdminPaymentsTab.tsx'),
+    'utf8'
+  );
+  assert.match(tabSource, /profiles\?select=id,phone,contact_phone&id=in\.\(/);
+  assert.match(tabSource, /Phone,/);
+  assert.match(tabSource, /No mobile/);
+  assert.match(tabSource, /matchesSessionSearch/);
+  assert.match(tabSource, /'buyer_phone'/);
+  assert.match(tabSource, /mobile/i);
 });

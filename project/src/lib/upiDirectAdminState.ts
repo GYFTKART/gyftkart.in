@@ -1,3 +1,22 @@
+import { normalizeIndianMobile } from './indianMobile.ts';
+
+export interface UpiBuyerInfo {
+  name?: string;
+  email?: string;
+  phone?: string | null;
+  mobile?: string | null;
+}
+
+export interface ProfilePhoneRow {
+  id?: string | null;
+  phone?: string | null;
+  contact_phone?: string | null;
+}
+
+export type ProfilePhoneMap =
+  | Map<string, string | null | undefined>
+  | Record<string, string | null | undefined>;
+
 export interface UpiPaymentSession {
   id: string;
   order_id: string;
@@ -6,7 +25,8 @@ export interface UpiPaymentSession {
   status: string;
   bank_ref: string | null;
   verification_level: string | null;
-  buyer: { name?: string; email?: string } | null;
+  buyer: UpiBuyerInfo | null;
+  customer_phone?: string | null;
   items: unknown[] | null;
   category: string;
   customer_utr: string | null;
@@ -138,11 +158,220 @@ export function computeUpiDailyStats(
   };
 }
 
+function cleanString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function lookupProfilePhone(
+  userId: string | null | undefined,
+  profilePhoneMap?: ProfilePhoneMap
+): string {
+  if (!userId || !profilePhoneMap) return '';
+  const raw =
+    profilePhoneMap instanceof Map
+      ? profilePhoneMap.get(userId)
+      : profilePhoneMap[userId];
+  return cleanString(raw);
+}
+
+export function extractProfilePhone(profile: ProfilePhoneRow | null | undefined): string {
+  if (!profile) return '';
+  return cleanString(profile.phone) || cleanString(profile.contact_phone) || '';
+}
+
+export function resolveCustomerPhone(
+  session: Pick<UpiPaymentSession, 'user_id' | 'buyer' | 'customer_phone'> | null | undefined,
+  profilePhoneMap?: ProfilePhoneMap
+): string {
+  if (!session) return '';
+  return (
+    lookupProfilePhone(session.user_id, profilePhoneMap) ||
+    cleanString(session.customer_phone) ||
+    cleanString(session.buyer?.phone) ||
+    cleanString(session.buyer?.mobile) ||
+    ''
+  );
+}
+
+export function formatCustomerPhone(raw: string | null | undefined): string {
+  const trimmed = cleanString(raw);
+  if (!trimmed) return '';
+  const normalized = normalizeIndianMobile(trimmed);
+  if (/^[6-9]\d{9}$/.test(normalized)) {
+    return `+91 ${normalized}`;
+  }
+  return trimmed;
+}
+
+export function buyerOf(
+  sessionOrBuyer:
+    | Pick<UpiPaymentSession, 'user_id' | 'buyer' | 'customer_phone'>
+    | UpiBuyerInfo
+    | null
+    | undefined,
+  profilePhoneMap?: ProfilePhoneMap
+): { name: string; email: string; phone: string } {
+  if (!sessionOrBuyer) {
+    return { name: '', email: '', phone: '' };
+  }
+  if ('buyer' in sessionOrBuyer || 'user_id' in sessionOrBuyer) {
+    const session = sessionOrBuyer as Pick<
+      UpiPaymentSession,
+      'user_id' | 'buyer' | 'customer_phone'
+    >;
+    return {
+      name: cleanString(session.buyer?.name),
+      email: cleanString(session.buyer?.email),
+      phone: resolveCustomerPhone(session, profilePhoneMap),
+    };
+  }
+  const buyer = sessionOrBuyer as UpiBuyerInfo;
+  return {
+    name: cleanString(buyer.name),
+    email: cleanString(buyer.email),
+    phone: cleanString(buyer.phone) || cleanString(buyer.mobile) || '',
+  };
+}
+
+export function mergeProfilePhonesIntoSessions(
+  sessions: UpiPaymentSession[],
+  profilePhoneMap: ProfilePhoneMap,
+  lookedUpUserIds?: Set<string>
+): UpiPaymentSession[] {
+  return sessions.map((s) => {
+    const profilePhone = lookupProfilePhone(s.user_id, profilePhoneMap);
+    if (profilePhone) {
+      return { ...s, customer_phone: profilePhone };
+    }
+    if (lookedUpUserIds && lookedUpUserIds.has(s.user_id)) {
+      return { ...s, customer_phone: null };
+    }
+    return s;
+  });
+}
+
+export function matchesPhoneSearch(
+  phone: string | null | undefined,
+  query: string
+): boolean {
+  const rawPhone = cleanString(phone);
+  const q = query.trim().toLowerCase();
+  if (!rawPhone || !q) return false;
+
+  const formatted = formatCustomerPhone(rawPhone);
+  if (
+    rawPhone.toLowerCase().includes(q) ||
+    formatted.toLowerCase().includes(q)
+  ) {
+    return true;
+  }
+
+  // Only apply digit-normalized matching when the query itself is phone-like
+  // so alphanumeric queries (order ids, emails) never false-match phone digits.
+  if (!/^[\d\s+\-()]+$/.test(q)) {
+    return false;
+  }
+
+  const qDigits = q.replace(/\D/g, '');
+  if (!qDigits) return false;
+
+  const phoneNormalized = normalizeIndianMobile(rawPhone);
+  const rawDigits = rawPhone.replace(/\D/g, '');
+  const phoneCandidates = new Set<string>();
+  if (phoneNormalized) {
+    phoneCandidates.add(phoneNormalized);
+    if (/^[6-9]\d{9}$/.test(phoneNormalized)) {
+      phoneCandidates.add(`91${phoneNormalized}`);
+      phoneCandidates.add(`0${phoneNormalized}`);
+    }
+  }
+  if (rawDigits) {
+    phoneCandidates.add(rawDigits);
+  }
+
+  const qNormalized = normalizeIndianMobile(q);
+  const qTrimmedZero = qDigits.replace(/^0+/, '');
+  const qVariants = new Set<string>([qDigits]);
+  if (qNormalized) qVariants.add(qNormalized);
+  if (qTrimmedZero) qVariants.add(qTrimmedZero);
+  if (qDigits.startsWith('0091') && qDigits.length > 4) {
+    qVariants.add(qDigits.slice(4));
+  }
+
+  for (const candidate of phoneCandidates) {
+    for (const variant of qVariants) {
+      if (variant && candidate.includes(variant)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function matchesSessionSearch(
+  session: UpiPaymentSession,
+  query: string,
+  profilePhoneMap?: ProfilePhoneMap
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const buyer = buyerOf(session, profilePhoneMap);
+  return (
+    session.order_id.toLowerCase().includes(q) ||
+    session.user_id.toLowerCase().includes(q) ||
+    (session.customer_utr ?? '').toLowerCase().includes(q) ||
+    (session.bank_ref ?? '').toLowerCase().includes(q) ||
+    buyer.name.toLowerCase().includes(q) ||
+    buyer.email.toLowerCase().includes(q) ||
+    matchesPhoneSearch(buyer.phone, q)
+  );
+}
+
 export function mergeUpdatedSession(
   sessions: UpiPaymentSession[],
   updatedRow: Partial<UpiPaymentSession> & { id: string }
 ): UpiPaymentSession[] {
-  return sessions.map((s) => (s.id === updatedRow.id ? { ...s, ...updatedRow } : s));
+  return sessions.map((s) => {
+    if (s.id !== updatedRow.id) return s;
+
+    const mergedCustomerPhone =
+      cleanString(updatedRow.customer_phone) ||
+      cleanString(s.customer_phone) ||
+      '';
+    const hasCustomerPhoneField =
+      mergedCustomerPhone !== '' ||
+      'customer_phone' in s ||
+      'customer_phone' in updatedRow;
+
+    let mergedBuyer = updatedRow.buyer !== undefined ? updatedRow.buyer : s.buyer;
+    if (updatedRow.buyer && s.buyer) {
+      const retainedPhone =
+        cleanString(updatedRow.buyer.phone) || cleanString(s.buyer.phone);
+      const retainedMobile =
+        cleanString(updatedRow.buyer.mobile) || cleanString(s.buyer.mobile);
+      mergedBuyer = {
+        ...s.buyer,
+        ...updatedRow.buyer,
+        ...(retainedPhone ? { phone: retainedPhone } : {}),
+        ...(retainedMobile ? { mobile: retainedMobile } : {}),
+      };
+    }
+
+    const next: UpiPaymentSession = {
+      ...s,
+      ...updatedRow,
+      buyer: mergedBuyer ?? null,
+    };
+
+    if (hasCustomerPhoneField) {
+      next.customer_phone =
+        mergedCustomerPhone ||
+        (updatedRow.customer_phone === null || s.customer_phone === null ? null : undefined);
+    }
+
+    return next;
+  });
 }
 
 export function formatRevertRemark(
@@ -296,8 +525,26 @@ export function reconcileReloadedSessions(
     };
   }
 
+  const prevPhoneBySessionId = new Map<string, string>();
+  const prevPhoneByUserId = new Map<string, string>();
+  for (const prev of currentSessions) {
+    const prevPhone = cleanString(prev.customer_phone);
+    if (prevPhone) {
+      prevPhoneBySessionId.set(prev.id, prevPhone);
+      if (prev.user_id) prevPhoneByUserId.set(prev.user_id, prevPhone);
+    }
+  }
+
+  const hydratedSessions = validSessions.map((row) => {
+    if (row.customer_phone !== undefined) return row;
+    const preserved =
+      prevPhoneBySessionId.get(row.id) ||
+      (row.user_id ? prevPhoneByUserId.get(row.user_id) : undefined);
+    return preserved ? { ...row, customer_phone: preserved } : row;
+  });
+
   return {
-    sessions: validSessions,
+    sessions: hydratedSessions,
     preservedExisting: false,
     error: null,
   };
