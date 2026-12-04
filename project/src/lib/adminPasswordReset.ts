@@ -270,6 +270,126 @@ export function validateResetPassword(
   return { valid: true };
 }
 
+export function validateChangePassword(
+  currentPassword: string,
+  newPassword: string,
+  confirmPassword: string
+): { valid: boolean; error?: string } {
+  if (!currentPassword) {
+    return { valid: false, error: 'Enter your current password.' };
+  }
+  const newPasswordValidation = validateResetPassword(newPassword, confirmPassword);
+  if (!newPasswordValidation.valid) {
+    return newPasswordValidation;
+  }
+  if (newPassword === currentPassword) {
+    return {
+      valid: false,
+      error: 'New password must be different from your current password.',
+    };
+  }
+  return { valid: true };
+}
+
+export function formatCurrentPasswordError(rawMessage?: string | null): string {
+  const cleaned = rawMessage?.trim() ?? '';
+  if (!cleaned || /invalid login credentials/i.test(cleaned)) {
+    return 'Current password is incorrect.';
+  }
+  return cleaned;
+}
+
+export interface AdminPasswordChangeSession {
+  access_token: string;
+  refresh_token?: string | null;
+  user?: { id?: string; email?: string | null } | null;
+}
+
+export async function executeAdminPasswordChange(deps: {
+  adminEmail?: string | null;
+  currentPassword: string;
+  newPassword: string;
+  signInWithPassword: (credentials: { email: string; password: string }) => Promise<{
+    data: {
+      session: AdminPasswordChangeSession | null;
+      user?: { id?: string; email?: string | null } | null;
+    };
+    error: { message?: string } | null;
+  }>;
+  updateUser: (attributes: { password: string }) => Promise<{
+    data?: { user?: { id?: string; email?: string | null } | null };
+    error: { message?: string } | null;
+  }>;
+  getSession?: () => Promise<{
+    data: { session: AdminPasswordChangeSession | null };
+    error: { message?: string } | null;
+  }>;
+  onSessionUpdated?: (session: AdminPasswordChangeSession) => void;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const cleanEmail = sanitizeEmail(deps.adminEmail ?? '');
+  if (!cleanEmail) {
+    return {
+      ok: false,
+      error: 'Admin email is unavailable for this session. Please sign in again.',
+    };
+  }
+
+  let verifiedSession: AdminPasswordChangeSession | null = null;
+  try {
+    const { data, error } = await deps.signInWithPassword({
+      email: cleanEmail,
+      password: deps.currentPassword,
+    });
+    if (error || !data?.session) {
+      return {
+        ok: false,
+        error: formatCurrentPasswordError(error?.message),
+      };
+    }
+    verifiedSession = data.session;
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatCurrentPasswordError(err instanceof Error ? err.message : undefined),
+    };
+  }
+
+  // Persist the rotated tokens immediately so even if updateUser fails,
+  // the admin's active session stays valid across refreshes and API calls.
+  deps.onSessionUpdated?.(verifiedSession);
+
+  try {
+    const { error } = await deps.updateUser({ password: deps.newPassword });
+    if (error) {
+      return {
+        ok: false,
+        error: error.message?.trim() || 'Could not update password. Please try again.',
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not update password. Please try again.',
+    };
+  }
+
+  if (deps.getSession) {
+    try {
+      const current = await deps.getSession();
+      if (current.data?.session?.access_token) {
+        deps.onSessionUpdated?.(current.data.session);
+      }
+    } catch {
+      // Session was already synced from signInWithPassword above.
+    }
+  }
+
+  return { ok: true };
+}
+
 export function clearCachedAdminSession(
   storage: Pick<Storage, 'removeItem'> | null | undefined = typeof localStorage !== 'undefined'
     ? localStorage

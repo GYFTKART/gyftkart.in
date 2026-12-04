@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   ADMIN_SESSION_STORAGE_KEY,
   clearCachedAdminSession,
+  executeAdminPasswordChange,
+  formatCurrentPasswordError,
   formatRecoveryLinkError,
   parseRecoveryParams,
   resolveRecoverySession,
+  validateChangePassword,
   validateForgotPasswordEmail,
   validateResetPassword,
 } from '../adminPasswordReset.ts';
@@ -244,4 +247,147 @@ test('clearCachedAdminSession removes gyftkart_admin_session and tolerates stora
       },
     });
   });
+});
+
+test('validateChangePassword enforces current password, >= 8 chars, match, and difference from current', () => {
+  assert.deepEqual(validateChangePassword('', 'newPass123', 'newPass123'), {
+    valid: false,
+    error: 'Enter your current password.',
+  });
+  assert.equal(validateChangePassword('oldPass123', 'short7!', 'short7!').valid, false);
+  assert.equal(validateChangePassword('oldPass123', 'newPass123', 'mismatch123').valid, false);
+  assert.deepEqual(validateChangePassword('samePass123', 'samePass123', 'samePass123'), {
+    valid: false,
+    error: 'New password must be different from your current password.',
+  });
+  assert.deepEqual(validateChangePassword('oldPass123', 'newPass123', 'newPass123'), {
+    valid: true,
+  });
+});
+
+test('formatCurrentPasswordError normalizes invalid credentials errors cleanly', () => {
+  assert.equal(formatCurrentPasswordError('Invalid login credentials'), 'Current password is incorrect.');
+  assert.equal(formatCurrentPasswordError(''), 'Current password is incorrect.');
+  assert.equal(formatCurrentPasswordError('Too many requests'), 'Too many requests');
+});
+
+test('executeAdminPasswordChange fails early if admin email is missing', async () => {
+  let signInCalled = false;
+  const res = await executeAdminPasswordChange({
+    adminEmail: '   ',
+    currentPassword: 'oldPass123',
+    newPassword: 'newPass123',
+    signInWithPassword: async () => {
+      signInCalled = true;
+      return { data: { session: null }, error: null };
+    },
+    updateUser: async () => ({ error: null }),
+  });
+
+  assert.equal(signInCalled, false);
+  assert.equal(res.ok, false);
+});
+
+test('executeAdminPasswordChange handles wrong current password without updating password or session', async () => {
+  let updateCalled = false;
+  let sessionSynced = false;
+
+  const res = await executeAdminPasswordChange({
+    adminEmail: 'Admin@GyftKart.in',
+    currentPassword: 'wrongPassword',
+    newPassword: 'newPass123',
+    signInWithPassword: async ({ email, password }) => {
+      assert.equal(email, 'admin@gyftkart.in');
+      assert.equal(password, 'wrongPassword');
+      return {
+        data: { session: null },
+        error: { message: 'Invalid login credentials' },
+      };
+    },
+    updateUser: async () => {
+      updateCalled = true;
+      return { error: null };
+    },
+    onSessionUpdated: () => {
+      sessionSynced = true;
+    },
+  });
+
+  assert.equal(updateCalled, false);
+  assert.equal(sessionSynced, false);
+  assert.deepEqual(res, { ok: false, error: 'Current password is incorrect.' });
+});
+
+test('executeAdminPasswordChange syncs rotated tokens even if updateUser fails afterwards', async () => {
+  const synced = [];
+
+  const res = await executeAdminPasswordChange({
+    adminEmail: 'admin@gyftkart.in',
+    currentPassword: 'oldPass123',
+    newPassword: 'newPass123',
+    signInWithPassword: async () => ({
+      data: {
+        session: {
+          access_token: 'rotated_atk_1',
+          refresh_token: 'rotated_rtk_1',
+          user: { id: 'uid_1', email: 'admin@gyftkart.in' },
+        },
+      },
+      error: null,
+    }),
+    updateUser: async () => ({
+      error: { message: 'Password should be stronger' },
+    }),
+    onSessionUpdated: (s) => synced.push(s),
+  });
+
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error, 'Password should be stronger');
+  }
+  assert.equal(synced.length, 1);
+  assert.equal(synced[0].access_token, 'rotated_atk_1');
+  assert.equal(synced[0].refresh_token, 'rotated_rtk_1');
+});
+
+test('executeAdminPasswordChange updates password and syncs latest session tokens on success', async () => {
+  const synced = [];
+  let updatedPayload = null;
+
+  const res = await executeAdminPasswordChange({
+    adminEmail: 'admin@gyftkart.in',
+    currentPassword: 'oldPass123',
+    newPassword: 'newPass123',
+    signInWithPassword: async () => ({
+      data: {
+        session: {
+          access_token: 'signin_atk',
+          refresh_token: 'signin_rtk',
+          user: { id: 'uid_1', email: 'admin@gyftkart.in' },
+        },
+      },
+      error: null,
+    }),
+    updateUser: async (attrs) => {
+      updatedPayload = attrs;
+      return { data: { user: { id: 'uid_1', email: 'admin@gyftkart.in' } }, error: null };
+    },
+    getSession: async () => ({
+      data: {
+        session: {
+          access_token: 'final_atk',
+          refresh_token: 'final_rtk',
+          user: { id: 'uid_1', email: 'admin@gyftkart.in' },
+        },
+      },
+      error: null,
+    }),
+    onSessionUpdated: (s) => synced.push(s),
+  });
+
+  assert.deepEqual(res, { ok: true });
+  assert.deepEqual(updatedPayload, { password: 'newPass123' });
+  assert.equal(synced.length, 2);
+  assert.equal(synced[1].access_token, 'final_atk');
+  assert.equal(synced[1].refresh_token, 'final_rtk');
 });

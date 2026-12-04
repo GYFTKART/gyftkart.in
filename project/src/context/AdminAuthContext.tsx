@@ -3,10 +3,15 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { supabase } from '@/lib/supabase';
+import {
+  ADMIN_SESSION_STORAGE_KEY,
+  type AdminPasswordChangeSession,
+} from '@/lib/adminPasswordReset';
 
 /**
  * Admin sessions are ISOLATED from customer sessions on purpose.
@@ -46,11 +51,12 @@ interface AdminAuthContextValue {
   loading: boolean;
   login: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
+  syncSession: (session: AdminPasswordChangeSession) => void;
 }
 
 const AdminAuthContext = createContext<AdminAuthContextValue | null>(null);
 
-const ADMIN_SESSION_KEY = 'gyftkart_admin_session';
+const ADMIN_SESSION_KEY = ADMIN_SESSION_STORAGE_KEY;
 
 function readCachedAdminSession(): AdminSessionCache | null {
   try {
@@ -93,6 +99,8 @@ async function checkIsAdmin(userId: string): Promise<boolean> {
 
 export function AdminAuthProvider({ children }: { children: ReactNode }) {
   const [admin, setAdmin] = useState<AdminUser | null>(null);
+  const adminRef = useRef<AdminUser | null>(null);
+  adminRef.current = admin;
   const [loading, setLoading] = useState(true);
   // setSession() ROTATES the refresh token — exactly one admin restore
   // per mount, and the rotated pair is written straight into the admin
@@ -164,14 +172,16 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
       if (session?.user) {
         if (active) {
           if (session.user.id === cached?.userId) {
-            // The admin's own session event (e.g. our restore): lift the
-            // fresh tokens into admin state.
-            setAdmin({
-              email: cached.email,
+            // The admin's own session event (e.g. our restore or password
+            // verification): lift the fresh tokens into both state and cache.
+            const synced: AdminSessionCache = {
+              email: session.user.email ?? cached.email,
               userId: cached.userId,
               token: session.access_token,
-              refreshToken: session.refresh_token,
-            });
+              refreshToken: session.refresh_token || cached.refreshToken,
+            };
+            cacheAdminSession(synced);
+            setAdmin(synced);
           } else if (!cached) {
             checkIsAdmin(session.user.id).then((isAdmin) => {
               if (active) {
@@ -239,6 +249,22 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
     return { ok: true };
   }, []);
 
+  const syncSession = useCallback((session: AdminPasswordChangeSession) => {
+    const cached = readCachedAdminSession();
+    const current = adminRef.current;
+    const email = session.user?.email ?? current?.email ?? cached?.email ?? '';
+    const userId = session.user?.id ?? current?.userId ?? cached?.userId ?? '';
+    const token = session.access_token || current?.token || cached?.token || '';
+    const refreshToken =
+      session.refresh_token || current?.refreshToken || cached?.refreshToken || '';
+
+    if (!email || !userId || !token || !refreshToken) return;
+
+    const next: AdminSessionCache = { email, userId, token, refreshToken };
+    cacheAdminSession(next);
+    setAdmin(next);
+  }, []);
+
   const logout = useCallback(() => {
     void supabase.auth.signOut();
     cacheAdminSession(null);
@@ -246,7 +272,7 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <AdminAuthContext.Provider value={{ admin, loading, login, logout }}>
+    <AdminAuthContext.Provider value={{ admin, loading, login, logout, syncSession }}>
       {children}
     </AdminAuthContext.Provider>
   );
