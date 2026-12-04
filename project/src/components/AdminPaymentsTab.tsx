@@ -25,17 +25,22 @@ import {
   applyRejectResultToSessions,
   applyReopenResultToSessions,
   applyRevertResultToSessions,
+  buildLinkedOrderMap,
   buyerOf,
   computeUpiDailyStats,
   extractProfilePhone,
   filterProofBearingSessions,
   formatCustomerPhone,
+  formatLinkedOrderDisplay,
   hasSessionProofPath,
   isJwtUsable,
   isProofBearingSession,
   matchesSessionSearch,
+  mergeLinkedOrdersIntoSessions,
   mergeProfilePhonesIntoSessions,
   reconcileReloadedSessions,
+  resolveLinkedOrderId,
+  type LinkedOrderRow,
   type ProfilePhoneRow,
   type ReloadSessionsOutcome,
   type UpiPaymentSession,
@@ -144,8 +149,6 @@ function itemsOf(s: UpSession): ItemView[] {
     })
     .filter((v): v is ItemView => v !== null);
 }
-
-const shortOrderId = (id: string) => (id.length > 13 ? `${id.slice(0, 13)}…` : id);
 
 type DateMode = 'all' | 'today' | 'yesterday' | 'week' | 'custom';
 type StatusFilter = 'all' | 'pending' | 'success' | 'rejected' | 'reverted';
@@ -616,9 +619,76 @@ export default function AdminPaymentsTab() {
             }
           }
 
+          const orderTargets = proofBearing.filter((s) => s.category !== 'TOPUP');
+          const fetchedOrders: LinkedOrderRow[] = [];
+          const lookedUpOrderSessionIds = new Set<string>();
+
+          if (orderTargets.length > 0) {
+            const ORDER_BATCH_SIZE = 20;
+            for (let i = 0; i < orderTargets.length; i += ORDER_BATCH_SIZE) {
+              const chunk = orderTargets.slice(i, i + ORDER_BATCH_SIZE);
+              const sessionIds = Array.from(
+                new Set(chunk.map((s) => (s.id ?? '').trim()).filter(Boolean))
+              );
+              const sessionOrderIds = Array.from(
+                new Set(chunk.map((s) => (s.order_id ?? '').trim()).filter(Boolean))
+              );
+              const orFilters: string[] = [];
+              if (sessionIds.length > 0) {
+                const encodedIds = sessionIds.map((id) => encodeURIComponent(id)).join(',');
+                orFilters.push(`youpi_payment_id.in.(${encodedIds})`);
+                orFilters.push(`upi_payment_id.in.(${encodedIds})`);
+                orFilters.push(`razorpay_payment_id.in.(${encodedIds})`);
+              }
+              if (sessionOrderIds.length > 0) {
+                const encodedOrderIds = sessionOrderIds
+                  .map((id) => encodeURIComponent(id))
+                  .join(',');
+                orFilters.push(`youpi_order_id.in.(${encodedOrderIds})`);
+                orFilters.push(`upi_order_id.in.(${encodedOrderIds})`);
+                orFilters.push(`razorpay_order_id.in.(${encodedOrderIds})`);
+              }
+              if (orFilters.length === 0) continue;
+
+              try {
+                const oRes = await restRequest(
+                  `orders?select=id,youpi_payment_id,youpi_order_id,upi_payment_id,upi_order_id,razorpay_payment_id,razorpay_order_id,status,created_at&or=(${orFilters.join(',')})`,
+                  { method: 'GET' }
+                );
+                if (oRes.ok && Array.isArray(oRes.data)) {
+                  for (const s of chunk) {
+                    lookedUpOrderSessionIds.add(s.id);
+                  }
+                  for (const row of oRes.data as LinkedOrderRow[]) {
+                    fetchedOrders.push(row);
+                  }
+                } else {
+                  console.warn(
+                    'Order ID lookup failed (sessions will still render):',
+                    oRes.errorMessage || `HTTP ${oRes.status}`
+                  );
+                }
+              } catch (orderErr) {
+                console.warn('Order ID lookup error:', orderErr);
+              }
+            }
+          }
+
+          const linkedOrderMap = buildLinkedOrderMap(orderTargets, fetchedOrders);
+          const hydratedWithPhones = mergeProfilePhonesIntoSessions(
+            rawRows,
+            profilePhoneMap,
+            lookedUpUserIds
+          );
+          const hydratedRows = mergeLinkedOrdersIntoSessions(
+            hydratedWithPhones,
+            linkedOrderMap,
+            lookedUpOrderSessionIds
+          );
+
           outcome = {
             ok: true,
-            rows: mergeProfilePhonesIntoSessions(rawRows, profilePhoneMap, lookedUpUserIds),
+            rows: hydratedRows,
             authenticated: true,
             preserveNonEmptyOnEmpty: isPostAction,
           };
@@ -748,9 +818,16 @@ export default function AdminPaymentsTab() {
         json.session && typeof json.session === 'object'
           ? (json.session as Partial<UpSession>)
           : null;
+      const returnedOrderId =
+        json.order &&
+        typeof json.order === 'object' &&
+        typeof (json.order as { id?: unknown }).id === 'string'
+          ? ((json.order as { id: string }).id).trim()
+          : null;
       setSessions((prev) =>
         applyConfirmResultToSessions(prev, s, {
           session: returnedSession,
+          orderId: returnedOrderId,
           bankRef,
         })
       );
@@ -1132,9 +1209,16 @@ export default function AdminPaymentsTab() {
           edgeRes.json?.session && typeof edgeRes.json.session === 'object'
             ? (edgeRes.json.session as Partial<UpSession>)
             : null;
+        const returnedOrderId =
+          edgeRes.json?.order &&
+          typeof edgeRes.json.order === 'object' &&
+          typeof (edgeRes.json.order as { id?: unknown }).id === 'string'
+            ? ((edgeRes.json.order as { id: string }).id).trim()
+            : null;
         setSessions((prev) =>
           applyReopenResultToSessions(prev, s, {
             session: returnedSession,
+            orderId: returnedOrderId,
             note: effectiveNote,
           })
         );
@@ -1276,9 +1360,12 @@ export default function AdminPaymentsTab() {
 
       // Reconcile order & gift cards
       const totalRupees = Number(s.amount_paise) / 100;
-      await restRequest('orders', {
+      const orderRes = await restRequest('orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
         body: JSON.stringify({
           user_id: s.user_id,
           total_amount: totalRupees,
@@ -1289,6 +1376,13 @@ export default function AdminPaymentsTab() {
           items: s.items,
         }),
       });
+      const insertedOrders = Array.isArray(orderRes.data)
+        ? (orderRes.data as Array<{ id?: unknown }>)
+        : orderRes.data && typeof orderRes.data === 'object'
+          ? [orderRes.data as { id?: unknown }]
+          : [];
+      const createdOrderId =
+        typeof insertedOrders[0]?.id === 'string' ? insertedOrders[0].id.trim() : null;
 
       const items = Array.isArray(s.items) ? s.items : [];
       if (items.length > 0) {
@@ -1333,6 +1427,7 @@ export default function AdminPaymentsTab() {
       setSessions((prev) =>
         applyReopenResultToSessions(prev, s, {
           session: updResult.updatedRow,
+          orderId: createdOrderId,
           status: updResult.appliedStatus,
           note: effectiveNote,
           completedAt: updResult.completedAt,
@@ -1583,7 +1678,12 @@ export default function AdminPaymentsTab() {
     let successCount = 0;
     let failCount = 0;
     const errors: string[] = [];
-    const succeeded: Array<{ target: UpSession; bankRef: string; session: Partial<UpSession> | null }> = [];
+    const succeeded: Array<{
+      target: UpSession;
+      bankRef: string;
+      session: Partial<UpSession> | null;
+      orderId: string | null;
+    }> = [];
 
     try {
       for (const s of targets) {
@@ -1600,7 +1700,13 @@ export default function AdminPaymentsTab() {
             res.json?.session && typeof res.json.session === 'object'
               ? (res.json.session as Partial<UpSession>)
               : null;
-          succeeded.push({ target: s, bankRef, session: returnedSession });
+          const returnedOrderId =
+            res.json?.order &&
+            typeof res.json.order === 'object' &&
+            typeof (res.json.order as { id?: unknown }).id === 'string'
+              ? ((res.json.order as { id: string }).id).trim()
+              : null;
+          succeeded.push({ target: s, bankRef, session: returnedSession, orderId: returnedOrderId });
         } else {
           failCount++;
           const json = res.json ?? {};
@@ -1615,6 +1721,7 @@ export default function AdminPaymentsTab() {
           for (const item of succeeded) {
             next = applyConfirmResultToSessions(next, item.target, {
               session: item.session,
+              orderId: item.orderId,
               bankRef: item.bankRef,
             });
           }
@@ -1760,6 +1867,8 @@ export default function AdminPaymentsTab() {
     const header = [
       'created_at',
       'order_id',
+      'gk_order_id',
+      'linked_order_id',
       'payment_session_id',
       'status',
       'category',
@@ -1775,9 +1884,13 @@ export default function AdminPaymentsTab() {
     ];
     const rows = filtered.map((s) => {
       const buyer = buyerOf(s);
+      const linkedOrderId = resolveLinkedOrderId(s);
+      const gkOrderId = formatLinkedOrderDisplay(linkedOrderId);
       return [
         s.created_at,
         s.order_id,
+        gkOrderId,
+        linkedOrderId,
         s.id,
         s.status,
         s.category,
@@ -1921,7 +2034,7 @@ export default function AdminPaymentsTab() {
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Search order id, UTR, customer name/email/mobile/user id…"
+            placeholder="Search #GK- order id, session ref, UTR, customer name/email/mobile…"
             className="w-full rounded-lg border border-slate-200 py-2 pl-9 pr-3 text-xs outline-none focus:border-slate-400"
           />
         </div>
@@ -2088,8 +2201,8 @@ export default function AdminPaymentsTab() {
                     </div>
                   </th>
                   <th className="w-[18%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">User / Customer</th>
-                  <th className="w-[22%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Reference</th>
-                  <th className="w-[12%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Order / Item</th>
+                  <th className="w-[19%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Reference</th>
+                  <th className="w-[15%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Order / Item</th>
                   <th className="w-[8%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400 text-left">Amount</th>
                   <th className="w-[14%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Date &amp; Time</th>
                   <th className="w-[12%] px-3 py-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">UTR &amp; Proof</th>
@@ -2100,6 +2213,8 @@ export default function AdminPaymentsTab() {
                 {visible.map((s, index) => {
                   const buyer = buyerOf(s);
                   const formattedPhone = formatCustomerPhone(buyer.phone);
+                  const linkedOrderId = resolveLinkedOrderId(s);
+                  const linkedOrderDisplay = formatLinkedOrderDisplay(linkedOrderId);
                   const items = itemsOf(s);
                   const displayIndex = filtered.length - ((currentPage - 1) * pageSize + index);
                   return (
@@ -2134,7 +2249,7 @@ export default function AdminPaymentsTab() {
                           <p className="mt-0.5 text-[11px] text-slate-400">No mobile</p>
                         )}
                       </td>
-                      <td className="w-[22%] px-3 py-3">
+                      <td className="w-[19%] px-3 py-3">
                         <p className="truncate font-bold text-slate-900" title={displayRef(s)}>{displayRef(s)}</p>
                         <p className="mt-0.5 flex flex-wrap items-center gap-1">
                           <span
@@ -2158,26 +2273,45 @@ export default function AdminPaymentsTab() {
                           </span>
                         </p>
                       </td>
-                      <td className="w-[12%] px-3 py-3">
+                      <td className="w-[15%] px-3 py-3">
                         {s.category === 'TOPUP' ? (
-                          <p className="truncate font-mono text-[11px] font-semibold text-slate-900" title={s.order_id}>
-                            {topupRef(s)}
-                          </p>
-                        ) : items.length === 0 ? (
-                          <p className="text-[11px] text-slate-400">—</p>
+                          <>
+                            <p className="truncate font-medium text-slate-700" title="GyftKart Wallet">
+                              GyftKart Wallet
+                            </p>
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500" title={s.order_id}>
+                              {topupRef(s)}
+                            </p>
+                          </>
                         ) : (
-                          <p className="truncate text-[11px] text-slate-600" title={items.map((it) => `${it.label} (${it.size})`).join(' · ')}>
-                            {items.slice(0, 2).map((it) => `${it.label} · ${it.size}`).join('  ·  ')}
-                            {items.length > 2 ? ` · +${items.length - 2} more` : ''}
-                          </p>
-                        )}
-                        {!s.order_id.startsWith('UPI-') && (
-                          <p
-                            className="mt-0.5 truncate font-mono text-[11px] font-semibold text-slate-900"
-                            title={s.order_id}
-                          >
-                            Order #{shortOrderId(s.order_id)}
-                          </p>
+                          <>
+                            {items.length === 0 ? (
+                              <p className="text-[11px] text-slate-400">—</p>
+                            ) : (
+                              <p className="truncate text-[11px] text-slate-600" title={items.map((it) => `${it.label} (${it.size})`).join(' · ')}>
+                                {items.slice(0, 2).map((it) => `${it.label} · ${it.size}`).join('  ·  ')}
+                                {items.length > 2 ? ` · +${items.length - 2} more` : ''}
+                              </p>
+                            )}
+                            {linkedOrderDisplay ? (
+                              <p className="mt-1 flex items-center gap-1 text-[11px]">
+                                <span className="shrink-0 text-slate-500">Order ID:</span>
+                                <span
+                                  className="inline-flex items-center rounded border border-slate-200/80 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800"
+                                  title={`Order UUID: ${linkedOrderId} · Session: ${s.order_id}`}
+                                >
+                                  {linkedOrderDisplay}
+                                </span>
+                              </p>
+                            ) : (
+                              <p
+                                className="mt-1 truncate text-[11px] font-medium text-slate-400"
+                                title={`No order row generated yet · Session: ${s.order_id}`}
+                              >
+                                Order: Pending
+                              </p>
+                            )}
+                          </>
                         )}
                       </td>
                       <td className="w-[8%] whitespace-nowrap px-3 py-3 font-semibold text-slate-900 text-left">

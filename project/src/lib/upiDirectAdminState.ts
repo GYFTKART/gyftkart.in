@@ -13,7 +13,23 @@ export interface ProfilePhoneRow {
   contact_phone?: string | null;
 }
 
+export interface LinkedOrderRow {
+  id?: string | null;
+  youpi_payment_id?: string | null;
+  youpi_order_id?: string | null;
+  upi_payment_id?: string | null;
+  upi_order_id?: string | null;
+  razorpay_payment_id?: string | null;
+  razorpay_order_id?: string | null;
+  status?: string | null;
+  created_at?: string | null;
+}
+
 export type ProfilePhoneMap =
+  | Map<string, string | null | undefined>
+  | Record<string, string | null | undefined>;
+
+export type LinkedOrderMap =
   | Map<string, string | null | undefined>
   | Record<string, string | null | undefined>;
 
@@ -27,6 +43,7 @@ export interface UpiPaymentSession {
   verification_level: string | null;
   buyer: UpiBuyerInfo | null;
   customer_phone?: string | null;
+  linked_order_id?: string | null;
   items: unknown[] | null;
   category: string;
   customer_utr: string | null;
@@ -162,16 +179,154 @@ function cleanString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function lookupMapValue(
+  key: string | null | undefined,
+  map?: Map<string, string | null | undefined> | Record<string, string | null | undefined>
+): string {
+  if (!key || !map) return '';
+  const raw = map instanceof Map ? map.get(key) : map[key];
+  return cleanString(raw);
+}
+
 function lookupProfilePhone(
   userId: string | null | undefined,
   profilePhoneMap?: ProfilePhoneMap
 ): string {
-  if (!userId || !profilePhoneMap) return '';
-  const raw =
-    profilePhoneMap instanceof Map
-      ? profilePhoneMap.get(userId)
-      : profilePhoneMap[userId];
-  return cleanString(raw);
+  return lookupMapValue(userId, profilePhoneMap);
+}
+
+export function formatLinkedOrderRef(orderId: string | null | undefined): string {
+  const clean = cleanString(orderId);
+  if (!clean) return '';
+  return `GK-${clean.slice(0, 8).toUpperCase()}`;
+}
+
+export function formatLinkedOrderDisplay(orderId: string | null | undefined): string {
+  const ref = formatLinkedOrderRef(orderId);
+  return ref ? `#${ref}` : '';
+}
+
+export function resolveLinkedOrderId(
+  session: Pick<UpiPaymentSession, 'id' | 'linked_order_id'> | null | undefined,
+  orderIdMap?: LinkedOrderMap
+): string {
+  if (!session) return '';
+  return (
+    lookupMapValue(session.id, orderIdMap) ||
+    cleanString(session.linked_order_id) ||
+    ''
+  );
+}
+
+const COMPLETED_ORDER_STATUSES = new Set(['successful', 'confirmed', 'delivered']);
+
+function orderMatchPriority(
+  order: LinkedOrderRow,
+  matchedByPaymentId: boolean
+): [number, number, number] {
+  const paymentRank = matchedByPaymentId ? 2 : 1;
+  const statusRank = COMPLETED_ORDER_STATUSES.has(cleanString(order.status).toLowerCase()) ? 1 : 0;
+  const ts = order.created_at ? Date.parse(order.created_at) : 0;
+  return [paymentRank, statusRank, Number.isFinite(ts) ? ts : 0];
+}
+
+function isHigherPriorityOrder(
+  candidate: [number, number, number],
+  current: [number, number, number] | undefined
+): boolean {
+  if (!current) return true;
+  if (candidate[0] !== current[0]) return candidate[0] > current[0];
+  if (candidate[1] !== current[1]) return candidate[1] > current[1];
+  return candidate[2] > current[2];
+}
+
+export function buildLinkedOrderMap(
+  sessions: Array<Pick<UpiPaymentSession, 'id' | 'order_id' | 'category'>>,
+  orders: LinkedOrderRow[]
+): Record<string, string> {
+  const sessionIdByPaymentRef = new Map<string, string>();
+  const sessionIdsByOrderRef = new Map<string, string[]>();
+
+  for (const s of sessions) {
+    if (s.category === 'TOPUP') continue;
+    const sid = cleanString(s.id);
+    if (!sid) continue;
+    sessionIdByPaymentRef.set(sid, sid);
+    const oid = cleanString(s.order_id);
+    if (oid) {
+      const list = sessionIdsByOrderRef.get(oid) ?? [];
+      list.push(sid);
+      sessionIdsByOrderRef.set(oid, list);
+    }
+  }
+
+  const bestScoreBySessionId = new Map<string, [number, number, number]>();
+  const result: Record<string, string> = {};
+
+  for (const order of orders) {
+    const orderUuid = cleanString(order.id);
+    if (!orderUuid) continue;
+
+    const paymentRefs = [
+      cleanString(order.youpi_payment_id),
+      cleanString(order.upi_payment_id),
+      cleanString(order.razorpay_payment_id),
+    ].filter(Boolean);
+
+    const matchedViaPayment = new Set<string>();
+    for (const ref of paymentRefs) {
+      const sid = sessionIdByPaymentRef.get(ref);
+      if (sid) matchedViaPayment.add(sid);
+    }
+
+    for (const sid of matchedViaPayment) {
+      const score = orderMatchPriority(order, true);
+      if (isHigherPriorityOrder(score, bestScoreBySessionId.get(sid))) {
+        bestScoreBySessionId.set(sid, score);
+        result[sid] = orderUuid;
+      }
+    }
+
+    const orderRefs = [
+      cleanString(order.youpi_order_id),
+      cleanString(order.upi_order_id),
+      cleanString(order.razorpay_order_id),
+    ].filter(Boolean);
+
+    for (const ref of orderRefs) {
+      const sids = sessionIdsByOrderRef.get(ref) ?? [];
+      for (const sid of sids) {
+        if (matchedViaPayment.has(sid)) continue;
+        const score = orderMatchPriority(order, false);
+        if (isHigherPriorityOrder(score, bestScoreBySessionId.get(sid))) {
+          bestScoreBySessionId.set(sid, score);
+          result[sid] = orderUuid;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+export function mergeLinkedOrdersIntoSessions(
+  sessions: UpiPaymentSession[],
+  orderIdMap: LinkedOrderMap,
+  lookedUpSessionIds?: Set<string>
+): UpiPaymentSession[] {
+  return sessions.map((s) => {
+    if (s.category === 'TOPUP') {
+      return s.linked_order_id ? { ...s, linked_order_id: null } : s;
+    }
+    const orderUuid = lookupMapValue(s.id, orderIdMap);
+    if (orderUuid) {
+      return { ...s, linked_order_id: orderUuid };
+    }
+    if (lookedUpSessionIds && lookedUpSessionIds.has(s.id)) {
+      return { ...s, linked_order_id: null };
+    }
+    return s;
+  });
 }
 
 export function extractProfilePhone(profile: ProfilePhoneRow | null | undefined): string {
@@ -312,14 +467,22 @@ export function matchesPhoneSearch(
 export function matchesSessionSearch(
   session: UpiPaymentSession,
   query: string,
-  profilePhoneMap?: ProfilePhoneMap
+  profilePhoneMap?: ProfilePhoneMap,
+  orderIdMap?: LinkedOrderMap
 ): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
   const buyer = buyerOf(session, profilePhoneMap);
+  const linkedOrderId = resolveLinkedOrderId(session, orderIdMap);
+  const linkedOrderDisplay = formatLinkedOrderDisplay(linkedOrderId);
+  const topupShortRef =
+    session.category === 'TOPUP' ? `top-${session.id.slice(0, 8).toLowerCase()}` : '';
   return (
     session.order_id.toLowerCase().includes(q) ||
     session.user_id.toLowerCase().includes(q) ||
+    (linkedOrderId ? linkedOrderId.toLowerCase().includes(q) : false) ||
+    (linkedOrderDisplay ? linkedOrderDisplay.toLowerCase().includes(q) : false) ||
+    (topupShortRef ? topupShortRef.includes(q) : false) ||
     (session.customer_utr ?? '').toLowerCase().includes(q) ||
     (session.bank_ref ?? '').toLowerCase().includes(q) ||
     buyer.name.toLowerCase().includes(q) ||
@@ -343,6 +506,15 @@ export function mergeUpdatedSession(
       mergedCustomerPhone !== '' ||
       'customer_phone' in s ||
       'customer_phone' in updatedRow;
+
+    const mergedLinkedOrderId =
+      cleanString(updatedRow.linked_order_id) ||
+      cleanString(s.linked_order_id) ||
+      '';
+    const hasLinkedOrderField =
+      mergedLinkedOrderId !== '' ||
+      'linked_order_id' in s ||
+      'linked_order_id' in updatedRow;
 
     let mergedBuyer = updatedRow.buyer !== undefined ? updatedRow.buyer : s.buyer;
     if (updatedRow.buyer && s.buyer) {
@@ -368,6 +540,12 @@ export function mergeUpdatedSession(
       next.customer_phone =
         mergedCustomerPhone ||
         (updatedRow.customer_phone === null || s.customer_phone === null ? null : undefined);
+    }
+
+    if (hasLinkedOrderField) {
+      next.linked_order_id =
+        mergedLinkedOrderId ||
+        (updatedRow.linked_order_id === null || s.linked_order_id === null ? null : undefined);
     }
 
     return next;
@@ -418,12 +596,18 @@ export function applyConfirmResultToSessions(
   target: UpiPaymentSession,
   result: {
     session?: Partial<UpiPaymentSession> | null;
+    order?: { id?: string | null } | null;
+    orderId?: string | null;
     bankRef: string;
     completedAt?: string;
   }
 ): UpiPaymentSession[] {
   const completedAt = result.completedAt ?? new Date().toISOString();
   const returned = result.session ?? null;
+  const resolvedOrderId =
+    cleanString(result.orderId) ||
+    cleanString(result.order?.id) ||
+    cleanString(returned?.linked_order_id);
 
   const patch: Partial<UpiPaymentSession> & { id: string } = {
     ...(returned ?? {}),
@@ -432,6 +616,7 @@ export function applyConfirmResultToSessions(
     bank_ref: returned?.bank_ref ?? result.bankRef,
     verification_level: returned?.verification_level ?? target.verification_level ?? 'MANUAL',
     completed_at: returned?.completed_at ?? completedAt,
+    ...(resolvedOrderId ? { linked_order_id: resolvedOrderId } : {}),
   };
 
   return mergeUpdatedSession(sessions, patch);
@@ -467,6 +652,8 @@ export function applyReopenResultToSessions(
   target: UpiPaymentSession,
   result: {
     session?: Partial<UpiPaymentSession> | null;
+    order?: { id?: string | null } | null;
+    orderId?: string | null;
     status?: string | null;
     note?: string | null;
     completedAt?: string;
@@ -475,6 +662,10 @@ export function applyReopenResultToSessions(
   const completedAt = result.completedAt ?? new Date().toISOString();
   const returned = result.session ?? null;
   const cleanNote = (result.note ?? '').trim() || DEFAULT_REOPEN_NOTE;
+  const resolvedOrderId =
+    cleanString(result.orderId) ||
+    cleanString(result.order?.id) ||
+    cleanString(returned?.linked_order_id);
 
   const patch: Partial<UpiPaymentSession> & { id: string } = {
     ...(returned ?? {}),
@@ -482,6 +673,7 @@ export function applyReopenResultToSessions(
     status: returned?.status || result.status || 'CONFIRMED',
     admin_remark: returned?.admin_remark ?? cleanNote,
     completed_at: returned?.completed_at ?? completedAt,
+    ...(resolvedOrderId ? { linked_order_id: resolvedOrderId } : {}),
   };
 
   return mergeUpdatedSession(sessions, patch);
@@ -527,20 +719,36 @@ export function reconcileReloadedSessions(
 
   const prevPhoneBySessionId = new Map<string, string>();
   const prevPhoneByUserId = new Map<string, string>();
+  const prevOrderBySessionId = new Map<string, string>();
   for (const prev of currentSessions) {
     const prevPhone = cleanString(prev.customer_phone);
     if (prevPhone) {
       prevPhoneBySessionId.set(prev.id, prevPhone);
       if (prev.user_id) prevPhoneByUserId.set(prev.user_id, prevPhone);
     }
+    const prevOrderId = cleanString(prev.linked_order_id);
+    if (prevOrderId) {
+      prevOrderBySessionId.set(prev.id, prevOrderId);
+    }
   }
 
   const hydratedSessions = validSessions.map((row) => {
-    if (row.customer_phone !== undefined) return row;
-    const preserved =
-      prevPhoneBySessionId.get(row.id) ||
-      (row.user_id ? prevPhoneByUserId.get(row.user_id) : undefined);
-    return preserved ? { ...row, customer_phone: preserved } : row;
+    let next = row;
+    if (next.customer_phone === undefined) {
+      const preservedPhone =
+        prevPhoneBySessionId.get(row.id) ||
+        (row.user_id ? prevPhoneByUserId.get(row.user_id) : undefined);
+      if (preservedPhone) {
+        next = { ...next, customer_phone: preservedPhone };
+      }
+    }
+    if (next.linked_order_id === undefined) {
+      const preservedOrderId = prevOrderBySessionId.get(row.id);
+      if (preservedOrderId) {
+        next = { ...next, linked_order_id: preservedOrderId };
+      }
+    }
+    return next;
   });
 
   return {

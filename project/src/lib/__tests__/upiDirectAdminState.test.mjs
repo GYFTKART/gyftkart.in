@@ -8,19 +8,24 @@ import {
   applyRejectResultToSessions,
   applyReopenResultToSessions,
   applyRevertResultToSessions,
+  buildLinkedOrderMap,
   buyerOf,
   computeUpiDailyStats,
   extractProfilePhone,
   formatCustomerPhone,
+  formatLinkedOrderDisplay,
+  formatLinkedOrderRef,
   formatRevertRemark,
   hasSessionProofPath,
   isJwtUsable,
   isProofBearingSession,
   matchesPhoneSearch,
   matchesSessionSearch,
+  mergeLinkedOrdersIntoSessions,
   mergeProfilePhonesIntoSessions,
   reconcileReloadedSessions,
   resolveCustomerPhone,
+  resolveLinkedOrderId,
 } from '../upiDirectAdminState.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -504,4 +509,176 @@ test('AdminPaymentsTab.tsx batch-fetches profiles phones, displays mobile column
   assert.match(tabSource, /matchesSessionSearch/);
   assert.match(tabSource, /'buyer_phone'/);
   assert.match(tabSource, /mobile/i);
+});
+
+test('buildLinkedOrderMap, mergeLinkedOrdersIntoSessions, and formatting resolve public.orders IDs', () => {
+  const sVoucherPay = makeSession({
+    id: '2a200208-f4fd-4cf6-98be-c53d0fdfccf4',
+    order_id: 'UPI-aaf17be2-1796390724648',
+    category: 'VOUCHER',
+  });
+  const sVoucherOrderRef = makeSession({
+    id: '8f890349-cc0c-41f7-9460-bc899c4e3ada',
+    order_id: 'UPI-1794309f-1796378230634',
+    category: 'VOUCHER',
+  });
+  const sVoucherPending = makeSession({
+    id: 'b96dc2a8-5b41-4e52-9a81-1124224968f0',
+    order_id: 'UPI-40c45037-1796371055803',
+    category: 'VOUCHER',
+    status: 'PENDING_VERIFICATION',
+  });
+  const sTopup = makeSession({
+    id: '11111111-2222-3333-4444-555555555555',
+    order_id: 'UPI-topup-1',
+    category: 'TOPUP',
+  });
+
+  const orderRows = [
+    {
+      id: 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae',
+      youpi_payment_id: '2a200208-f4fd-4cf6-98be-c53d0fdfccf4',
+      youpi_order_id: 'UPI-aaf17be2-1796390724648',
+      status: 'successful',
+      created_at: '2026-12-04T10:21:00.000Z',
+    },
+    {
+      id: 'b7d726bc-9a98-43aa-9620-dd068dbf98ec',
+      youpi_payment_id: null,
+      upi_order_id: 'UPI-1794309f-1796378230634',
+      status: 'PENDING_VERIFICATION',
+      created_at: '2026-12-04T10:19:00.000Z',
+    },
+    {
+      // Duplicate older pending order by order_id should lose to newer successful/payment match
+      id: '00000000-0000-0000-0000-000000000099',
+      youpi_payment_id: null,
+      youpi_order_id: 'UPI-aaf17be2-1796390724648',
+      status: 'PENDING_VERIFICATION',
+      created_at: '2026-12-04T10:18:00.000Z',
+    },
+    {
+      // TOPUP should never be linked to an orders row
+      id: '99999999-9999-9999-9999-999999999999',
+      youpi_payment_id: '11111111-2222-3333-4444-555555555555',
+      status: 'successful',
+    },
+  ];
+
+  const orderMap = buildLinkedOrderMap(
+    [sVoucherPay, sVoucherOrderRef, sVoucherPending, sTopup],
+    orderRows
+  );
+  assert.equal(orderMap[sVoucherPay.id], 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae');
+  assert.equal(orderMap[sVoucherOrderRef.id], 'b7d726bc-9a98-43aa-9620-dd068dbf98ec');
+  assert.equal(orderMap[sVoucherPending.id], undefined);
+  assert.equal(orderMap[sTopup.id], undefined);
+
+  const merged = mergeLinkedOrdersIntoSessions(
+    [sVoucherPay, sVoucherOrderRef, sVoucherPending, sTopup],
+    orderMap,
+    new Set([sVoucherPay.id, sVoucherOrderRef.id, sVoucherPending.id])
+  );
+  assert.equal(merged[0].linked_order_id, 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae');
+  assert.equal(merged[1].linked_order_id, 'b7d726bc-9a98-43aa-9620-dd068dbf98ec');
+  assert.equal(merged[2].linked_order_id, null);
+  assert.equal(merged[3].linked_order_id, undefined);
+
+  assert.equal(formatLinkedOrderRef(merged[0].linked_order_id), 'GK-A96691E7');
+  assert.equal(formatLinkedOrderDisplay(merged[0].linked_order_id), '#GK-A96691E7');
+  assert.equal(formatLinkedOrderDisplay(null), '');
+  assert.equal(resolveLinkedOrderId(merged[0]), 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae');
+  assert.equal(resolveLinkedOrderId(merged[2]), '');
+});
+
+test('confirm, reopen, revert, reject, and reload preserve or capture linked_order_id', () => {
+  const pending = makeSession({
+    id: 'sess-ord-1',
+    status: 'PENDING_VERIFICATION',
+    bank_ref: null,
+    completed_at: null,
+  });
+
+  // Confirm captures newly created order.id immediately
+  const confirmed = applyConfirmResultToSessions([pending], pending, {
+    session: { id: 'sess-ord-1', status: 'SUCCESS' },
+    orderId: 'c3d4e5f6-1111-2222-3333-444455556666',
+    bankRef: '123456789012',
+    completedAt: TODAY_COMPLETED_ISO,
+  });
+  assert.equal(confirmed[0].linked_order_id, 'c3d4e5f6-1111-2222-3333-444455556666');
+  assert.equal(formatLinkedOrderDisplay(confirmed[0].linked_order_id), '#GK-C3D4E5F6');
+
+  // Revert & Reject preserve linked_order_id even when returned session omits it
+  const reverted = applyRevertResultToSessions(confirmed, confirmed[0], {
+    session: { id: 'sess-ord-1', status: 'REVERTED' },
+    reason: 'Mismatch',
+  });
+  assert.equal(reverted[0].linked_order_id, 'c3d4e5f6-1111-2222-3333-444455556666');
+
+  const rejected = applyRejectResultToSessions(confirmed, confirmed[0], {
+    session: { id: 'sess-ord-1', status: 'REJECTED' },
+    remark: 'Bad UTR',
+  });
+  assert.equal(rejected[0].linked_order_id, 'c3d4e5f6-1111-2222-3333-444455556666');
+
+  // Reopen captures new order.id or preserves existing one
+  const reopened = applyReopenResultToSessions(rejected, rejected[0], {
+    session: { id: 'sess-ord-1', status: 'CONFIRMED' },
+    orderId: 'd4e5f6a7-7777-8888-9999-000011112222',
+    note: 'Re-approved',
+  });
+  assert.equal(reopened[0].linked_order_id, 'd4e5f6a7-7777-8888-9999-000011112222');
+
+  // Reload without linked_order_id (e.g. transient orders query failure) preserves previous order ID
+  const reloadedWithoutOrders = reconcileReloadedSessions(reopened, {
+    ok: true,
+    authenticated: true,
+    rows: [makeSession({ id: 'sess-ord-1', status: 'CONFIRMED' })],
+  });
+  assert.equal(
+    reloadedWithoutOrders.sessions[0].linked_order_id,
+    'd4e5f6a7-7777-8888-9999-000011112222'
+  );
+});
+
+test('matchesSessionSearch matches #GK-XXXXXXXX, GK-XXXXXXXX, raw linked_order_id UUID, and TOPUP ref', () => {
+  const voucherSession = makeSession({
+    id: '2a200208-f4fd-4cf6-98be-c53d0fdfccf4',
+    order_id: 'UPI-aaf17be2-1796390724648',
+    category: 'VOUCHER',
+    linked_order_id: 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae',
+  });
+  const topupSession = makeSession({
+    id: '9f8e7d6c-1111-2222-3333-444455556666',
+    order_id: 'UPI-9f8e7d6c-1796390724648',
+    category: 'TOPUP',
+  });
+
+  assert.equal(matchesSessionSearch(voucherSession, '#GK-A96691E7'), true);
+  assert.equal(matchesSessionSearch(voucherSession, 'gk-a96691e7'), true);
+  assert.equal(matchesSessionSearch(voucherSession, 'A96691E7'), true);
+  assert.equal(matchesSessionSearch(voucherSession, 'a96691e7-a6ab-4e90-8d5f-7eb9d681efae'), true);
+  assert.equal(matchesSessionSearch(voucherSession, '#GK-DEADBEEF'), false);
+  assert.equal(matchesSessionSearch(topupSession, 'TOP-9F8E7D6C'), true);
+});
+
+test('AdminPaymentsTab.tsx queries live public.orders columns, renders Order ID / Pending, and exports CSV columns', () => {
+  const tabSource = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src', 'components', 'AdminPaymentsTab.tsx'),
+    'utf8'
+  );
+  assert.match(
+    tabSource,
+    /orders\?select=id,youpi_payment_id,youpi_order_id,upi_payment_id,upi_order_id,razorpay_payment_id,razorpay_order_id,status,created_at/
+  );
+  assert.match(tabSource, /buildLinkedOrderMap/);
+  assert.match(tabSource, /mergeLinkedOrdersIntoSessions/);
+  assert.match(tabSource, /formatLinkedOrderDisplay/);
+  assert.match(tabSource, /Order ID:/);
+  assert.match(tabSource, /Order: Pending/);
+  assert.match(tabSource, /GyftKart Wallet/);
+  assert.match(tabSource, /'gk_order_id'/);
+  assert.match(tabSource, /'linked_order_id'/);
+  assert.match(tabSource, /Prefer:\s*'return=representation'/);
 });
