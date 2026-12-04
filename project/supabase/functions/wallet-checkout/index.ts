@@ -30,6 +30,7 @@
 
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { validateCheckoutPhones } from '../_shared/indian-mobile.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -60,10 +61,16 @@ serve(async (req) => {
     if (userError || !user) return jsonResponse({ error: 'Invalid or expired session' }, 401);
 
     const body = await req.json();
-    const items = body?.items;
-    if (!Array.isArray(items) || items.length === 0) {
+    const rawItems = body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
       return jsonResponse({ error: 'Invalid items' }, 400);
     }
+
+    const phoneValidation = validateCheckoutPhones({ items: rawItems });
+    if (!phoneValidation.ok) {
+      return jsonResponse({ error: phoneValidation.error }, 400);
+    }
+    const items = phoneValidation.items;
 
     // Compute the cart total SERVER-SIDE: amount (rupees) × quantity per
     // item, in paise. Never trust a client-supplied total.

@@ -4,6 +4,24 @@
  * and client-side sliding-window rate limiting for sensitive operations.
  */
 
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  normalizeIndianMobile,
+  validateIndianMobile,
+  type IndianMobileValidationResult,
+} from './indianMobile.ts';
+
+export {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  normalizeIndianMobile,
+  validateIndianMobile,
+  type IndianMobileValidationResult,
+};
+
 // -----------------------------------------------------------------------------
 // 1. Input Sanitization & Anti-XSS Utilities
 // -----------------------------------------------------------------------------
@@ -67,13 +85,10 @@ export function sanitizeEmail(email: string): string {
 }
 
 /**
- * Validates and standardizes Indian phone numbers.
+ * Validates and standardizes Indian mobile numbers to the canonical 10-digit core.
  */
 export function sanitizePhone(phone: string): string {
-  if (typeof phone !== 'string') return '';
-  // Keep only digits and optional leading '+'
-  const digits = phone.trim().replace(/[^\d+]/g, '');
-  return digits.slice(0, 15);
+  return normalizeIndianMobile(phone).slice(0, 15);
 }
 
 /**

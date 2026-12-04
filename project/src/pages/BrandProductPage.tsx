@@ -24,6 +24,12 @@ import { useCart } from '@/context/CartContext';
 import { useAuth } from '@/context/CustomerAuthContext';
 import { useToast } from '@/components/Toast';
 import { inr } from '@/lib/format';
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  validateIndianMobile,
+} from '@/lib/security';
 
 const occasions = ['Birthday', 'Wedding', 'Anniversary', 'Festival', 'Thank You', 'Congrats', 'New Baby', 'Apology'];
 
@@ -248,6 +254,7 @@ export default function BrandProductPage() {
   const [recipientName, setRecipientName] = useState('');
   const [recipientEmail, setRecipientEmail] = useState('');
   const [recipientPhone, setRecipientPhone] = useState('');
+  const [phoneTouched, setPhoneTouched] = useState(false);
   const [message, setMessage] = useState('');
   const [occasion, setOccasion] = useState('');
   const [touched, setTouched] = useState(false);
@@ -264,6 +271,7 @@ export default function BrandProductPage() {
     setRecipientName('');
     setRecipientEmail('');
     setRecipientPhone('');
+    setPhoneTouched(false);
   };
 
   const selectSelfMode = () => {
@@ -274,7 +282,8 @@ export default function BrandProductPage() {
     setGiftFor('self');
     setRecipientName(session.name);
     setRecipientEmail(session.email);
-    setRecipientPhone(session.phone ?? '');
+    setRecipientPhone(filterIndianMobileInput(session.phone ?? ''));
+    setPhoneTouched(false);
   };
 
   // Keeps self-mode's (hidden) recipient fields in sync with the logged-in
@@ -285,7 +294,7 @@ export default function BrandProductPage() {
     if (giftFor === 'self' && session) {
       setRecipientName(session.name);
       setRecipientEmail(session.email);
-      setRecipientPhone(session.phone ?? '');
+      setRecipientPhone(filterIndianMobileInput(session.phone ?? ''));
     }
   }, [giftFor, session]);
 
@@ -364,7 +373,10 @@ export default function BrandProductPage() {
 
   const amountValid = numericAmount >= (brand?.min_amount ?? 0) && numericAmount <= (brand?.max_amount ?? 0);
   const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail);
-  const phoneValid = /^[0-9+\-\s]{7,15}$/.test(recipientPhone);
+  const phoneCheck = validateIndianMobile(recipientPhone);
+  const phoneValid = phoneCheck.isValid;
+  const showPhoneError =
+    !phoneValid && (touched || (recipientPhone.length > 0 && (phoneTouched || recipientPhone.length === 10)));
   const nameValid = recipientName.trim().length >= 2;
 
   const canAdd = amountValid && emailValid && phoneValid && nameValid && numericAmount > 0;
@@ -379,7 +391,7 @@ export default function BrandProductPage() {
     quantity,
     recipient_name: recipientName,
     recipient_email: recipientEmail,
-    recipient_phone: recipientPhone,
+    recipient_phone: phoneCheck.normalized,
     message,
     occasion,
   });
@@ -752,19 +764,72 @@ export default function BrandProductPage() {
                   <div>
                     <input
                       type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
                       value={recipientPhone}
-                      onChange={(e) => setRecipientPhone(e.target.value)}
-                      placeholder="Recipient phone"
+                      onChange={(e) => setRecipientPhone(filterIndianMobileInput(e.target.value))}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData('text');
+                        if (pasted) {
+                          e.preventDefault();
+                          setRecipientPhone(
+                            mergePastedIndianMobile(
+                              recipientPhone,
+                              e.currentTarget.selectionStart,
+                              e.currentTarget.selectionEnd,
+                              pasted
+                            )
+                          );
+                        }
+                      }}
+                      onBlur={() => setPhoneTouched(true)}
+                      placeholder="Recipient mobile (10 digits)"
                       className={`w-full rounded-2xl border-2 bg-white px-4 py-3 text-sm outline-none transition-colors ${
-                        touched && !phoneValid
+                        showPhoneError
                           ? 'border-rose-300 focus:border-rose-400 focus:ring-2 focus:ring-rose-100'
                           : 'border-slate-200 focus:border-brand-400 focus:ring-2 focus:ring-brand-100'
                       }`}
                     />
-                    {touched && !phoneValid && (
-                      <p className="mt-1.5 text-xs text-rose-500">Enter a valid phone number.</p>
+                    {showPhoneError && (
+                      <p className="mt-1.5 text-xs text-rose-500">{INDIAN_MOBILE_ERROR}</p>
                     )}
                   </div>
+                </div>
+              )}
+
+              {giftFor === 'self' && session && !validateIndianMobile(session.phone ?? '').isValid && (
+                <div className="mt-4">
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
+                    value={recipientPhone}
+                    onChange={(e) => setRecipientPhone(filterIndianMobileInput(e.target.value))}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text');
+                      if (pasted) {
+                        e.preventDefault();
+                        setRecipientPhone(
+                          mergePastedIndianMobile(
+                            recipientPhone,
+                            e.currentTarget.selectionStart,
+                            e.currentTarget.selectionEnd,
+                            pasted
+                          )
+                        );
+                      }
+                    }}
+                    onBlur={() => setPhoneTouched(true)}
+                    placeholder="Your 10-digit Indian mobile number"
+                    className={`w-full rounded-2xl border-2 bg-white px-4 py-3 text-sm outline-none transition-colors ${
+                      showPhoneError
+                        ? 'border-rose-300 focus:border-rose-400 focus:ring-2 focus:ring-rose-100'
+                        : 'border-slate-200 focus:border-brand-400 focus:ring-2 focus:ring-brand-100'
+                    }`}
+                  />
+                  {showPhoneError && (
+                    <p className="mt-1.5 text-xs text-rose-500">{INDIAN_MOBILE_ERROR}</p>
+                  )}
                 </div>
               )}
             </div>

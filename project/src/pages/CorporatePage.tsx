@@ -18,6 +18,12 @@ import Reveal from '@/components/Reveal';
 import { SEO } from '@/components/SEO';
 import { supabase } from '@/lib/supabase';
 import { useToast } from '@/components/Toast';
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  validateIndianMobile,
+} from '@/lib/security';
 
 const benefits = [
   { icon: PiggyBank, title: 'Volume discounts', text: 'Tiered pricing that scales — save more as your order grows.' },
@@ -41,6 +47,8 @@ export default function CorporatePage() {
   const { push } = useToast();
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [phoneTouched, setPhoneTouched] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [form, setForm] = useState({
     company_name: '',
     contact_name: '',
@@ -63,16 +71,24 @@ export default function CorporatePage() {
         : [...f.occasions, o],
     }));
 
+  const phoneCheck = validateIndianMobile(form.phone);
+  const showPhoneError =
+    !phoneCheck.isValid && (submitAttempted || (form.phone.length > 0 && (phoneTouched || form.phone.length === 10)));
+
   const valid =
     form.company_name.trim() &&
     form.contact_name.trim() &&
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email) &&
-    /^[0-9+\-\s]{7,15}$/.test(form.phone);
+    phoneCheck.isValid;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitAttempted(true);
     if (!valid) {
-      push('Please complete the required fields', 'error');
+      push(
+        !phoneCheck.isValid ? INDIAN_MOBILE_ERROR : 'Please complete the required fields',
+        'error'
+      );
       return;
     }
     setSubmitting(true);
@@ -81,7 +97,7 @@ export default function CorporatePage() {
         company_name: form.company_name.trim(),
         contact_name: form.contact_name.trim(),
         email: form.email.trim(),
-        phone: form.phone.trim(),
+        phone: phoneCheck.normalized,
         employee_count: form.employee_count,
         budget: form.budget,
         occasions: form.occasions.join(', '),
@@ -90,6 +106,8 @@ export default function CorporatePage() {
       });
       if (error) throw error;
       setSubmitted(true);
+      setPhoneTouched(false);
+      setSubmitAttempted(false);
       push('Inquiry submitted! Our team will be in touch.', 'success');
     } catch (err) {
       push(err instanceof Error ? err.message : 'Something went wrong', 'error');
@@ -335,11 +353,32 @@ export default function CorporatePage() {
                       <Field label="Phone" required>
                         <input
                           type="tel"
+                          inputMode="numeric"
+                          maxLength={10}
                           value={form.phone}
-                          onChange={(e) => update('phone', e.target.value)}
-                          placeholder="+91 98765 43210"
-                          className={inputCls}
+                          onChange={(e) => update('phone', filterIndianMobileInput(e.target.value))}
+                          onPaste={(e) => {
+                            const pasted = e.clipboardData.getData('text');
+                            if (pasted) {
+                              e.preventDefault();
+                              update(
+                                'phone',
+                                mergePastedIndianMobile(
+                                  form.phone,
+                                  e.currentTarget.selectionStart,
+                                  e.currentTarget.selectionEnd,
+                                  pasted
+                                )
+                              );
+                            }
+                          }}
+                          onBlur={() => setPhoneTouched(true)}
+                          placeholder="9876543210"
+                          className={`${inputCls} ${showPhoneError ? 'border-rose-300 focus:border-rose-400 focus:ring-rose-100' : ''}`}
                         />
+                        {showPhoneError && (
+                          <p className="mt-1.5 text-xs text-rose-500">{INDIAN_MOBILE_ERROR}</p>
+                        )}
                       </Field>
                     </div>
 

@@ -17,6 +17,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/context/CustomerAuthContext';
 import { inr } from '@/lib/format';
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  validateIndianMobile,
+} from '@/lib/security';
 
 export default function ProfilePage() {
   const { session, updateProfile } = useAuth();
@@ -24,6 +30,7 @@ export default function ProfilePage() {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
+  const [mobileTouched, setMobileTouched] = useState(false);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -40,12 +47,13 @@ export default function ProfilePage() {
     if (session) {
       setName(session.name);
       setEmail(session.email);
-      setMobile(session.phone);
+      setMobile(filterIndianMobileInput(session.phone ?? ''));
     } else {
       setName('');
       setEmail('');
       setMobile('');
     }
+    setMobileTouched(false);
     setPassword('');
     setFormError('');
     setSuccessMsg('');
@@ -58,6 +66,10 @@ export default function ProfilePage() {
     return () => clearTimeout(t);
   }, [successMsg]);
 
+  const mobileCheck = validateIndianMobile(mobile);
+  const showMobileInlineError =
+    mobile.length > 0 && !mobileCheck.isValid && (mobileTouched || mobile.length === 10);
+
   const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
@@ -65,7 +77,6 @@ export default function ProfilePage() {
 
     const trimmedName = name.trim();
     const trimmedEmail = email.trim().toLowerCase();
-    const trimmedMobile = mobile.trim();
 
     if (!trimmedName || !trimmedEmail) {
       setFormError('Name and email cannot be empty.');
@@ -75,8 +86,9 @@ export default function ProfilePage() {
       setFormError('Please enter a valid email address.');
       return;
     }
-    if (trimmedMobile && !/^[0-9+\-\s]{7,15}$/.test(trimmedMobile)) {
-      setFormError('Please enter a valid mobile number.');
+    if (!mobileCheck.isValid) {
+      setMobileTouched(true);
+      setFormError(INDIAN_MOBILE_ERROR);
       return;
     }
     if (password && password.length < 6) {
@@ -87,7 +99,7 @@ export default function ProfilePage() {
     setSubmitting(true);
     const result = await updateProfile({
       name: trimmedName,
-      phone: trimmedMobile,
+      phone: mobileCheck.normalized,
       email: trimmedEmail,
       password: password || undefined,
     });
@@ -282,12 +294,36 @@ export default function ProfilePage() {
                   <Phone className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                   <input
                     type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
                     value={mobile}
-                    onChange={(e) => setMobile(e.target.value)}
-                    placeholder="+91 98765 43210"
-                    className="w-full rounded-2xl border border-slate-200 bg-white pl-9 pr-3 py-3 text-sm text-slate-700 placeholder:text-slate-400 focus:border-brand-400 focus:ring-2 focus:ring-brand-200 outline-none transition"
+                    onChange={(e) => setMobile(filterIndianMobileInput(e.target.value))}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text');
+                      if (pasted) {
+                        e.preventDefault();
+                        setMobile(
+                          mergePastedIndianMobile(
+                            mobile,
+                            e.currentTarget.selectionStart,
+                            e.currentTarget.selectionEnd,
+                            pasted
+                          )
+                        );
+                      }
+                    }}
+                    onBlur={() => setMobileTouched(true)}
+                    placeholder="9876543210"
+                    className={`w-full rounded-2xl border bg-white pl-9 pr-3 py-3 text-sm text-slate-700 placeholder:text-slate-400 focus:ring-2 outline-none transition ${
+                      showMobileInlineError
+                        ? 'border-red-300 focus:border-red-400 focus:ring-red-100'
+                        : 'border-slate-200 focus:border-brand-400 focus:ring-brand-200'
+                    }`}
                   />
                 </div>
+                {showMobileInlineError && (
+                  <p className="text-xs text-red-600">{INDIAN_MOBILE_ERROR}</p>
+                )}
               </div>
             </div>
 

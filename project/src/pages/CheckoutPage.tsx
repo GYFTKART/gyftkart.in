@@ -33,6 +33,7 @@ import {
   SETTINGS_UPDATED_EVENT,
 } from '@/lib/paymentSettings';
 import { resolveCheckoutGateway } from '@/lib/paymentGatewayPolicy';
+import { validateIndianMobile } from '@/lib/security';
 
 type Step = 'review' | 'pay' | 'success';
 type Gateway = 'upi' | 'wallet' | 'razorpay';
@@ -136,6 +137,8 @@ export default function CheckoutPage() {
   const total = subtotal + convenienceFee;
 
   const validBuyer = buyerName.trim().length >= 2 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail);
+  const buyerPhoneCheck = validateIndianMobile(session?.phone ?? '');
+  const normalizedBuyerPhone = buyerPhoneCheck.isValid ? buyerPhoneCheck.normalized : undefined;
   const upiDirectReady = paymentSettings.upi_direct_enabled;
 
   // Runs only after the chosen gateway (Razorpay or YouPI) has been
@@ -165,7 +168,10 @@ export default function CheckoutPage() {
       quantity: it.quantity,
       recipient_name: it.recipient_name,
       recipient_email: it.recipient_email,
-      recipient_phone: it.recipient_phone,
+      recipient_phone: (() => {
+        const pc = validateIndianMobile(it.recipient_phone ?? '');
+        return pc.isValid ? pc.normalized : it.recipient_phone;
+      })(),
       message: it.message,
       occasion: it.occasion,
       gift_card_code: genCode(),
@@ -550,6 +556,7 @@ export default function CheckoutPage() {
                           items={items}
                           buyerName={buyerName}
                           buyerEmail={buyerEmail}
+                          buyerPhone={normalizedBuyerPhone}
                           disabled={!validBuyer || !upiDirectReady}
                           onSuccess={handlePaymentSuccess}
                           onError={handlePaymentError}
@@ -603,6 +610,7 @@ export default function CheckoutPage() {
                           items={items}
                           buyerName={buyerName}
                           buyerEmail={buyerEmail}
+                          buyerPhone={normalizedBuyerPhone}
                           disabled={!validBuyer}
                           onSuccess={handlePaymentSuccess}
                           onError={handlePaymentError}

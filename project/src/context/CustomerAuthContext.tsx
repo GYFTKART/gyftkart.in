@@ -10,9 +10,10 @@ import {
 import { useLocation } from 'react-router-dom';
 import { supabase } from '@/lib/supabase';
 import {
+  INDIAN_MOBILE_ERROR,
   sanitizeEmail,
   sanitizeInput,
-  sanitizePhone,
+  validateIndianMobile,
   checkRateLimit,
   resetRateLimit,
 } from '@/lib/security';
@@ -237,9 +238,11 @@ async function performRestore(): Promise<Session | null> {
         await supabase.auth.signOut();
         return null;
       }
+      const rawPhone = prof.phone || cached.phone;
+      const phoneCheck = validateIndianMobile(rawPhone);
       freshProfileFields = {
         name: prof.full_name || cached.name,
-        phone: prof.phone || cached.phone,
+        phone: phoneCheck.isValid ? phoneCheck.normalized : rawPhone,
         customer_type: prof.customer_type || cached.customer_type || 'B2C',
         company_name: prof.company_name ?? cached.company_name,
         brand_trade_name: prof.brand_trade_name ?? cached.brand_trade_name,
@@ -336,7 +339,14 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
 
       const trimmedName = sanitizeInput(name, 100);
       const trimmedEmail = sanitizeEmail(email);
-      const trimmedPhone = sanitizePhone(phone);
+      const phoneCheck = validateIndianMobile(phone);
+      if (!phoneCheck.isValid) {
+        return {
+          ok: false,
+          error: phoneCheck.error ?? INDIAN_MOBILE_ERROR,
+        };
+      }
+      const trimmedPhone = phoneCheck.normalized;
 
       const { data, error } = await supabase.auth.signUp({
         email: trimmedEmail,
@@ -439,11 +449,13 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
       };
     }
 
+    const rawLoginPhone = profileData?.phone ?? meta?.phone ?? '';
+    const loginPhoneCheck = validateIndianMobile(rawLoginPhone);
     const newSession: Session = {
       id: data.user.id,
       name: profileData?.full_name ?? meta?.name ?? '',
       email: data.user.email ?? trimmedEmail,
-      phone: profileData?.phone ?? meta?.phone ?? '',
+      phone: loginPhoneCheck.isValid ? loginPhoneCheck.normalized : rawLoginPhone,
       token: data.session?.access_token ?? '',
       refreshToken: data.session?.refresh_token ?? '',
       customer_type: profileData?.customer_type ?? meta?.customer_type ?? 'B2C',
@@ -492,10 +504,14 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
       // restoreSessionOnce must have re-attached the token) — updateUser
       // is a no-op against the anon key.
       const trimmedName = profile.name.trim();
-      const trimmedPhone = profile.phone.trim();
+      const phoneCheck = validateIndianMobile(profile.phone);
+      if (!phoneCheck.isValid) {
+        return { ok: false, error: phoneCheck.error ?? INDIAN_MOBILE_ERROR };
+      }
+      const normalizedPhone = phoneCheck.normalized;
 
       const attributes: Parameters<typeof supabase.auth.updateUser>[0] = {
-        data: { name: trimmedName, phone: trimmedPhone },
+        data: { name: trimmedName, phone: normalizedPhone },
       };
       if (profile.password) attributes.password = profile.password;
       if (profile.email) attributes.email = profile.email.trim().toLowerCase();
@@ -503,6 +519,19 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
       const { data, error } = await supabase.auth.updateUser(attributes);
       if (error || !data.user) {
         return { ok: false, error: error?.message ?? 'Could not update your profile.' };
+      }
+
+      const { error: profileError } = await supabase
+        .from('profiles')
+        .update({
+          full_name: trimmedName,
+          phone: normalizedPhone,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', data.user.id);
+
+      if (profileError) {
+        return { ok: false, error: profileError.message || 'Could not update your profile.' };
       }
 
       // Email changes: when "confirm email change" is on, Supabase keeps
@@ -520,7 +549,7 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
         const updated: Session = {
           ...current,
           name: trimmedName,
-          phone: trimmedPhone,
+          phone: normalizedPhone,
           // Keep the old email in the local cache until Supabase has
           // actually recorded the change (confirm-email flow).
           email: needsEmailConfirmation ? current.email : (data.user.email ?? current.email),

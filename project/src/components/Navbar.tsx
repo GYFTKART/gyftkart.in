@@ -29,6 +29,12 @@ import { useCart } from '@/context/CartContext';
 import { useAuth } from '@/context/CustomerAuthContext';
 import { supabase } from '@/lib/supabase';
 import { inr } from '@/lib/format';
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  validateIndianMobile,
+} from '@/lib/security';
 
 const navLinks = [
   { to: '/brands', label: 'Brands' },
@@ -94,6 +100,7 @@ export default function Navbar() {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [phoneTouched, setPhoneTouched] = useState(false);
   const [password, setPassword] = useState('');
 
   // Forgot password fields
@@ -183,6 +190,7 @@ export default function Navbar() {
     setName('');
     setEmail('');
     setPhone('');
+    setPhoneTouched(false);
     setPassword('');
     setShowPassword(false);
     setFormError('');
@@ -222,10 +230,15 @@ export default function Navbar() {
 
   const switchMode = (mode: AuthMode) => {
     setFormError('');
+    setPhoneTouched(false);
     setShowPassword(false);
     setForgotSent(false);
     setAuthMode(mode);
   };
+
+  const phoneCheck = validateIndianMobile(phone);
+  const showPhoneInlineError =
+    authMode === 'signup' && phone.length > 0 && !phoneCheck.isValid && (phoneTouched || phone.length === 10);
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -233,9 +246,8 @@ export default function Navbar() {
 
     const trimmedName = name.trim();
     const trimmedEmail = email.trim().toLowerCase();
-    const trimmedPhone = phone.trim();
 
-    if (!trimmedName || !trimmedEmail || !trimmedPhone || !password) {
+    if (!trimmedName || !trimmedEmail || !phone.trim() || !password) {
       setFormError('Please fill in all fields.');
       return;
     }
@@ -243,8 +255,9 @@ export default function Navbar() {
       setFormError('Please enter a valid email address.');
       return;
     }
-    if (!/^[0-9+\-\s]{7,15}$/.test(trimmedPhone)) {
-      setFormError('Please enter a valid phone number.');
+    if (!phoneCheck.isValid) {
+      setPhoneTouched(true);
+      setFormError(INDIAN_MOBILE_ERROR);
       return;
     }
     if (password.length < 6) {
@@ -252,7 +265,7 @@ export default function Navbar() {
       return;
     }
 
-    const result = await signup(trimmedName, trimmedEmail, trimmedPhone, password);
+    const result = await signup(trimmedName, trimmedEmail, phoneCheck.normalized, password);
     if (!result.ok) {
       setFormError(result.error ?? 'Something went wrong. Please try again.');
       return;
@@ -786,15 +799,41 @@ export default function Navbar() {
                     </div>
                   )}
                   {authMode === 'signup' && (
-                    <div className="relative">
-                      <Phone className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="tel"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="Phone number"
-                        className="w-full rounded-2xl border border-slate-200 bg-white pl-9 pr-3 py-3 text-sm text-slate-700 placeholder:text-slate-400 focus:border-brand-400 focus:ring-2 focus:ring-brand-200 outline-none transition"
-                      />
+                    <div>
+                      <div className="relative">
+                        <Phone className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <input
+                          type="tel"
+                          inputMode="numeric"
+                          maxLength={10}
+                          value={phone}
+                          onChange={(e) => setPhone(filterIndianMobileInput(e.target.value))}
+                          onPaste={(e) => {
+                            const pasted = e.clipboardData.getData('text');
+                            if (pasted) {
+                              e.preventDefault();
+                              setPhone(
+                                mergePastedIndianMobile(
+                                  phone,
+                                  e.currentTarget.selectionStart,
+                                  e.currentTarget.selectionEnd,
+                                  pasted
+                                )
+                              );
+                            }
+                          }}
+                          onBlur={() => setPhoneTouched(true)}
+                          placeholder="10-digit mobile number"
+                          className={`w-full rounded-2xl border bg-white pl-9 pr-3 py-3 text-sm text-slate-700 placeholder:text-slate-400 focus:ring-2 outline-none transition ${
+                            showPhoneInlineError
+                              ? 'border-red-300 focus:border-red-400 focus:ring-red-100'
+                              : 'border-slate-200 focus:border-brand-400 focus:ring-brand-200'
+                          }`}
+                        />
+                      </div>
+                      {showPhoneInlineError && (
+                        <p className="mt-1.5 text-xs text-red-600">{INDIAN_MOBILE_ERROR}</p>
+                      )}
                     </div>
                   )}
                   <div className="relative">

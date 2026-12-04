@@ -28,6 +28,12 @@ import { useAdminAuth } from '@/context/AdminAuthContext';
 import { AdminTopBar, AdminBackButton } from '@/components/AdminHeader';
 import { inr } from '@/lib/format';
 import { useToast } from '@/components/Toast';
+import {
+  INDIAN_MOBILE_ERROR,
+  filterIndianMobileInput,
+  mergePastedIndianMobile,
+  validateIndianMobile,
+} from '@/lib/security';
 
 export interface B2bCustomer {
   id: string;
@@ -658,6 +664,7 @@ function CreateB2bCustomerModal({
   const [contactPersonName, setContactPersonName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [phoneTouched, setPhoneTouched] = useState(false);
   const [password, setPassword] = useState('');
   const [autoGenPassword, setAutoGenPassword] = useState(true);
   const [creditLimit, setCreditLimit] = useState('');
@@ -674,6 +681,10 @@ function CreateB2bCustomerModal({
     }
   }, [autoGenPassword]);
 
+  const phoneCheck = validateIndianMobile(phone);
+  const showPhoneError =
+    phone.length > 0 && !phoneCheck.isValid && (phoneTouched || phone.length === 10);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
@@ -684,6 +695,11 @@ function CreateB2bCustomerModal({
 
     if (!trimmedCompany) {
       setErrorMsg('Company/Firm name is required.');
+      return;
+    }
+    if (!phoneCheck.isValid) {
+      setPhoneTouched(true);
+      setErrorMsg(INDIAN_MOBILE_ERROR);
       return;
     }
     if (!trimmedEmail || !/^\S+@\S+\.\S+$/.test(trimmedEmail)) {
@@ -711,7 +727,7 @@ function CreateB2bCustomerModal({
         p_gstin: gstin.trim().toUpperCase() || null,
         p_pan: pan.trim().toUpperCase() || null,
         p_contact_person_name: contactPersonName.trim() || null,
-        p_contact_phone: phone.trim() || null,
+        p_contact_phone: phoneCheck.normalized,
         p_billing_address: billingAddress.trim() || null,
         p_billing_state: billingState.trim() || null,
         p_billing_city: billingCity.trim() || null,
@@ -837,14 +853,39 @@ function CreateB2bCustomerModal({
               </div>
 
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">Contact Mobile Number</label>
+                <label className="font-semibold text-slate-700 block mb-1">Contact Mobile Number *</label>
                 <input
                   type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  required
                   value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+91 98765 43210"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-brand-500 outline-none"
+                  onChange={(e) => setPhone(filterIndianMobileInput(e.target.value))}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text');
+                    if (pasted) {
+                      e.preventDefault();
+                      setPhone(
+                        mergePastedIndianMobile(
+                          phone,
+                          e.currentTarget.selectionStart,
+                          e.currentTarget.selectionEnd,
+                          pasted
+                        )
+                      );
+                    }
+                  }}
+                  onBlur={() => setPhoneTouched(true)}
+                  placeholder="9876543210"
+                  className={`w-full px-3 py-2 rounded-xl border outline-none ${
+                    showPhoneError
+                      ? 'border-red-300 focus:border-red-500'
+                      : 'border-slate-200 focus:border-brand-500'
+                  }`}
                 />
+                {showPhoneError && (
+                  <p className="mt-1 text-[11px] text-red-600">{INDIAN_MOBILE_ERROR}</p>
+                )}
               </div>
             </div>
           </div>
@@ -1004,7 +1045,8 @@ function EditB2bCustomerModal({
   const [gstin, setGstin] = useState(customer.gstin || '');
   const [pan, setPan] = useState(customer.pan || '');
   const [contactPersonName, setContactPersonName] = useState(customer.contact_person_name || '');
-  const [phone, setPhone] = useState(customer.phone || customer.contact_phone || '');
+  const [phone, setPhone] = useState(filterIndianMobileInput(customer.phone || customer.contact_phone || ''));
+  const [phoneTouched, setPhoneTouched] = useState(false);
   const [billingAddress, setBillingAddress] = useState(customer.billing_address || '');
   const [billingCity, setBillingCity] = useState(customer.billing_city || '');
   const [billingState, setBillingState] = useState(customer.billing_state || 'Uttar Pradesh');
@@ -1012,12 +1054,21 @@ function EditB2bCustomerModal({
   const [creditLimit, setCreditLimit] = useState(String(customer.credit_limit || 0));
   const [status, setStatus] = useState<'active' | 'inactive'>(customer.status);
 
+  const editPhoneCheck = validateIndianMobile(phone);
+  const showEditPhoneError =
+    phone.length > 0 && !editPhoneCheck.isValid && (phoneTouched || phone.length === 10);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
     if (!companyName.trim()) {
       setErrorMsg('Company name cannot be blank.');
+      return;
+    }
+    if (!editPhoneCheck.isValid) {
+      setPhoneTouched(true);
+      setErrorMsg(INDIAN_MOBILE_ERROR);
       return;
     }
 
@@ -1030,7 +1081,7 @@ function EditB2bCustomerModal({
         p_gstin: gstin.trim().toUpperCase() || null,
         p_pan: pan.trim().toUpperCase() || null,
         p_contact_person_name: contactPersonName.trim() || null,
-        p_contact_phone: phone.trim() || null,
+        p_contact_phone: editPhoneCheck.normalized,
         p_billing_address: billingAddress.trim() || null,
         p_billing_state: billingState.trim() || null,
         p_billing_city: billingCity.trim() || null,
@@ -1131,13 +1182,39 @@ function EditB2bCustomerModal({
             </div>
 
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Contact Phone</label>
+              <label className="font-semibold text-slate-700 block mb-1">Contact Phone *</label>
               <input
                 type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                required
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:border-brand-500 outline-none"
+                onChange={(e) => setPhone(filterIndianMobileInput(e.target.value))}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text');
+                  if (pasted) {
+                    e.preventDefault();
+                    setPhone(
+                      mergePastedIndianMobile(
+                        phone,
+                        e.currentTarget.selectionStart,
+                        e.currentTarget.selectionEnd,
+                        pasted
+                      )
+                    );
+                  }
+                }}
+                onBlur={() => setPhoneTouched(true)}
+                placeholder="9876543210"
+                className={`w-full px-3 py-2 rounded-xl border outline-none ${
+                  showEditPhoneError
+                    ? 'border-red-300 focus:border-red-500'
+                    : 'border-slate-200 focus:border-brand-500'
+                }`}
               />
+              {showEditPhoneError && (
+                <p className="mt-1 text-[11px] text-red-600">{INDIAN_MOBILE_ERROR}</p>
+              )}
             </div>
           </div>
 

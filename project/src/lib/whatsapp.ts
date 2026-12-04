@@ -3,8 +3,13 @@
  * for Gift Cards, Tax Invoices, and Order Confirmations.
  */
 
+import { normalizeIndianMobile, validateIndianMobile } from './indianMobile.ts';
+
 export function sanitizePhoneNumber(phone: string): string {
-  // Remove all non-digits
+  const normalized = normalizeIndianMobile(phone);
+  if (validateIndianMobile(normalized).isValid) {
+    return `91${normalized}`;
+  }
   const digits = phone.replace(/\D/g, '');
   if (!digits) return '';
   // If 10 digits (standard Indian mobile number), prepend 91

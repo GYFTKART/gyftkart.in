@@ -12,6 +12,7 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { buildUpiUri, checkUpiDirectAvailability, rupeesToPaise } from '../_shared/upi-direct.js';
+import { validateCheckoutPhones } from '../_shared/indian-mobile.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -53,6 +54,21 @@ serve(async (req) => {
     };
 
     const body = await req.json();
+
+    const phoneValidation = validateCheckoutPhones({
+      buyer: body.buyer,
+      items: body.items,
+    });
+    if (!phoneValidation.ok) {
+      return jsonResponse({ error: phoneValidation.error }, 400);
+    }
+    const validatedBuyer =
+      phoneValidation.buyer && typeof phoneValidation.buyer === 'object'
+        ? phoneValidation.buyer
+        : derivedBuyer;
+    const validatedItems = Array.isArray(phoneValidation.items)
+      ? phoneValidation.items
+      : body.items;
 
     // VOUCHER (default) keeps the original flow: server-priced in rupees,
     // items mandatory. TOPUP carries the paisa amount from the client
@@ -148,11 +164,8 @@ serve(async (req) => {
         user_id: user.id,
         order_id: orderId,
         amount_paise: Number(amountPaise),
-        items: category === 'TOPUP' ? [] : body.items,
-        buyer:
-          body.buyer && typeof body.buyer === 'object'
-            ? body.buyer
-            : derivedBuyer,
+        items: category === 'TOPUP' ? [] : validatedItems,
+        buyer: validatedBuyer,
         status: 'AWAITING_PAYMENT',
         expires_at: expiresAt,
         category,

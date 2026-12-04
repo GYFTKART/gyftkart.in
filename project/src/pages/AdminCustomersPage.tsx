@@ -26,6 +26,7 @@ import { AdminTopBar, AdminBackButton } from '@/components/AdminHeader';
 import { useToast } from '@/components/Toast';
 import { formatDateTime } from '@/lib/format';
 import ConfirmActionModal from '@/components/ConfirmActionModal';
+import { INDIAN_MOBILE_ERROR, validateIndianMobile } from '@/lib/security';
 
 export interface AdminCustomerRecord {
   id: string;
@@ -378,9 +379,22 @@ export default function AdminCustomersPage() {
   // Single verification handler (Email or Phone - Toggle Verify/Unverify)
   const handleConfirmSingleVerify = async () => {
     if (!verifyModalCustomer) return;
-    setIsVerifyingSingle(true);
     const { customer, type, targetVerified } = verifyModalCustomer;
     const isEmail = type === 'EMAIL';
+
+    if (!isEmail && targetVerified) {
+      const phoneCheck = validateIndianMobile(customer.phone);
+      if (!phoneCheck.isValid) {
+        push(
+          `Cannot verify phone for ${customer.full_name || customer.email}: ${INDIAN_MOBILE_ERROR}`,
+          'error'
+        );
+        setVerifyModalCustomer(null);
+        return;
+      }
+    }
+
+    setIsVerifyingSingle(true);
     const verifyType: 'email' | 'phone' = isEmail ? 'email' : 'phone';
     const nowIso = new Date().toISOString();
 
@@ -392,8 +406,11 @@ export default function AdminCustomersPage() {
         is_verified: targetVerified,
       });
 
-      // 2. Secondary fallback: direct profiles update if RPC is missing
+      // 2. Secondary fallback: direct profiles update only if RPC is missing
       if (rpcError) {
+        if (/Indian mobile number/i.test(rpcError.message || '')) {
+          throw new Error(rpcError.message);
+        }
         console.warn('RPC admin_verify_customer error, falling back to direct profiles update:', rpcError.message);
         const payload = isEmail
           ? {
@@ -413,7 +430,7 @@ export default function AdminCustomersPage() {
           .eq('id', customer.id);
 
         if (updateError) {
-          console.warn('Direct verification update error:', updateError.message);
+          throw new Error(updateError.message || rpcError.message);
         }
       }
 
@@ -458,6 +475,21 @@ export default function AdminCustomersPage() {
   // Bulk action handler (Block, Unblock, Verify Email, Verify Phone)
   const handleExecuteBulkAction = async () => {
     if (!bulkModalAction || selectedCustomerIds.size === 0) return;
+
+    if (bulkModalAction === 'VERIFY_PHONE') {
+      const invalidSelected = customers.filter(
+        (c) => selectedCustomerIds.has(c.id) && !validateIndianMobile(c.phone).isValid
+      );
+      if (invalidSelected.length > 0) {
+        push(
+          `Cannot bulk verify phone (${invalidSelected.length} selected customer${invalidSelected.length > 1 ? 's' : ''} have invalid numbers). ${INDIAN_MOBILE_ERROR}`,
+          'error'
+        );
+        setBulkModalAction(null);
+        return;
+      }
+    }
+
     setIsUpdatingBulk(true);
 
     const targetIds = Array.from(selectedCustomerIds);

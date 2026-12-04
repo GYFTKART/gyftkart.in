@@ -7,7 +7,7 @@ import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/context/CustomerAuthContext';
 import { useToast } from '@/components/Toast';
 import type { OrderRow } from '@/components/RazorpayCheckoutButton';
-import { sanitizeUtr, checkRateLimit } from '@/lib/security';
+import { sanitizeUtr, checkRateLimit, validateIndianMobile } from '@/lib/security';
 import {
   SETTINGS_UPDATED_EVENT,
   getPublicPaymentSettings,
@@ -26,6 +26,7 @@ interface UpiDirectProps {
   topUpAmountPaise?: number;
   buyerName: string;
   buyerEmail: string;
+  buyerPhone?: string;
   disabled?: boolean;
   onSuccess?: (order: OrderRow) => void;
   /** Fired when payment proof / UTR is submitted by the user. */
@@ -60,6 +61,7 @@ export default function UpiDirectCheckoutButton({
   topUpAmountPaise,
   buyerName,
   buyerEmail,
+  buyerPhone,
   disabled,
   onSuccess,
   onProofSubmitted,
@@ -242,6 +244,17 @@ export default function UpiDirectCheckoutButton({
         return;
       }
 
+      const normalizedBuyerPhone = buyerPhone ? validateIndianMobile(buyerPhone) : null;
+      const buyerPayload: { name: string; email: string; phone?: string } = {
+        name: buyerName,
+        email: buyerEmail,
+      };
+      if (buyerPhone && buyerPhone.trim()) {
+        buyerPayload.phone = normalizedBuyerPhone?.isValid
+          ? normalizedBuyerPhone.normalized
+          : buyerPhone.trim();
+      }
+
       const { data: paymentData, error: paymentError } = await supabase.functions.invoke(
         'create-upi-intent-payment',
         {
@@ -250,7 +263,7 @@ export default function UpiDirectCheckoutButton({
             : {
                 amount,
                 items,
-                buyer: { name: buyerName, email: buyerEmail },
+                buyer: buyerPayload,
               },
         }
       );
