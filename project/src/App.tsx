@@ -34,6 +34,7 @@ const NotFoundPage = lazy(() => import('@/pages/NotFoundPage'));
 
 // Lazy-loaded Admin pages (heavy ledgers, dashboards, reconciliations)
 const AdminLoginPage = lazy(() => import('@/pages/AdminLoginPage'));
+const AdminResetPasswordPage = lazy(() => import('@/pages/AdminResetPasswordPage'));
 const AdminDashboardPage = lazy(() => import('@/pages/AdminDashboardPage'));
 const AdminUpiDirectPage = lazy(() => import('@/pages/AdminUpiDirectPage'));
 const AdminCustomerLedgerPage = lazy(() => import('@/pages/AdminCustomerLedgerPage'));
@@ -356,6 +357,7 @@ export default function App() {
                       </AdminAuthProvider>
                     }
                   />
+                  <Route path="/admin/reset-password" element={<AdminResetPasswordPage />} />
                   <Route
                     path="/admin/dashboard"
                     element={

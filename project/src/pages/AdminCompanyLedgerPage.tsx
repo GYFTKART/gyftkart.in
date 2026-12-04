@@ -569,7 +569,7 @@ export default function AdminCompanyLedgerPage() {
             <div className="text-right text-xs text-slate-500">
               <p>Generated: {formatDateTime(new Date().toISOString())}</p>
               <p>Period: {fromDate || 'Inception'} to {toDate || 'Present'}</p>
-              <p>Auditor: {admin?.email ?? 'gyftkart@gmail.com'}</p>
+              <p>Auditor: {admin?.email || 'Admin'}</p>
             </div>
           </div>
         </div>

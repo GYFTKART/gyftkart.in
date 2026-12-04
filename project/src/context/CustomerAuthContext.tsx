@@ -3,9 +3,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
+import { useLocation } from 'react-router-dom';
 import { supabase } from '@/lib/supabase';
 import {
   sanitizeEmail,
@@ -288,18 +290,30 @@ function restoreSessionOnce(): Promise<Session | null> {
 }
 
 export function CustomerAuthProvider({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
   const [session, setSession] = useState<Session | null>(() => getCachedSession());
   const [authReady, setAuthReady] = useState(false);
+  const hasRestoredRef = useRef(false);
 
   // On mount, re-attach the cached JWT to the Supabase client so it's
   // actually authenticated for this page load — the local `session`
   // state above only restores the UI-facing profile fields synchronously
   // from localStorage; it does nothing to the Supabase client itself.
+  // Skip while on /admin* routes so a cached customer session never
+  // overwrites an admin session or a /admin/reset-password recovery session
+  // on the shared Supabase singleton.
   useEffect(() => {
+    if (pathname.startsWith('/admin')) {
+      setAuthReady(true);
+      return;
+    }
+    if (hasRestoredRef.current) return;
+
     let cancelled = false;
 
     restoreSessionOnce().then((restored) => {
       if (cancelled) return;
+      hasRestoredRef.current = true;
       setSession(restored);
       setAuthReady(true);
     });
@@ -307,7 +321,7 @@ export function CustomerAuthProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [pathname]);
 
   const signup = useCallback(
     async (name: string, email: string, phone: string, password: string): Promise<SignupResult> => {

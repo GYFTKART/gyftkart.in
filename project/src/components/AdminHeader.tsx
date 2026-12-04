@@ -68,7 +68,7 @@ export function AdminTopBar() {
         {/* Right: Signed in context + Red Sign Out Button */}
         <div className="flex items-center gap-3 shrink-0">
           <span className="text-xs text-gray-500 font-medium hidden sm:inline">
-            Signed in as {admin.email || 'gyftkart@gmail.com'}
+            Signed in as {admin.email || 'Admin'}
           </span>
           <button
             onClick={handleLogout}
