@@ -11,6 +11,7 @@ import {
   decideUpiSession,
   buildUpiUri,
   rupeesToPaise,
+  checkUpiDirectAvailability,
 } from '../upi-direct.js';
 
 const baseSession = {
@@ -143,4 +144,23 @@ test('rupeesToPaise exact rounding (no float drift)', () => {
   assert.equal(rupeesToPaise(0), null);
   assert.equal(rupeesToPaise(-1), null);
   assert.equal(rupeesToPaise(NaN), null);
+});
+
+test('gateway availability guard blocks disabled UPI Direct with 503', () => {
+  const disabled = checkUpiDirectAvailability({ upi_direct_enabled: false });
+  assert.deepEqual(disabled, {
+    enabled: false,
+    status: 503,
+    error: 'UPI Direct gateway is temporarily unavailable',
+  });
+
+  const enabled = checkUpiDirectAvailability({ upi_direct_enabled: true });
+  assert.deepEqual(enabled, { enabled: true, status: 200 });
+
+  const missingRow = checkUpiDirectAvailability(null);
+  assert.deepEqual(missingRow, { enabled: true, status: 200 });
+
+  const dbError = checkUpiDirectAvailability(null, { message: 'connection failed' });
+  assert.equal(dbError.enabled, false);
+  assert.equal(dbError.status, 503);
 });

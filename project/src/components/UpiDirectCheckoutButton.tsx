@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Copy, FileImage, Loader2, Smartphone, ShieldCheck, Wallet, X } from 'lucide-react';
+import { AlertTriangle, Copy, FileImage, Loader2, Smartphone, ShieldCheck, Wallet, X } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { FunctionsHttpError } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
@@ -8,6 +8,12 @@ import { useAuth } from '@/context/CustomerAuthContext';
 import { useToast } from '@/components/Toast';
 import type { OrderRow } from '@/components/RazorpayCheckoutButton';
 import { sanitizeUtr, checkRateLimit } from '@/lib/security';
+import {
+  SETTINGS_UPDATED_EVENT,
+  getPublicPaymentSettings,
+  type PaymentGatewaySettings,
+} from '@/lib/paymentSettings';
+import { extractEdgeFunctionError } from '@/lib/paymentGatewayPolicy';
 
 interface UpiDirectProps {
   /** Total amount in rupees (e.g. 499 for ₹499). */
@@ -80,6 +86,37 @@ export default function UpiDirectCheckoutButton({
   const [proofOk, setProofOk] = useState(false);
   const [proofError, setProofError] = useState<string | null>(null);
   const [backendMissing, setBackendMissing] = useState(false);
+  const [gatewayEnabled, setGatewayEnabled] = useState(true);
+  const [checkingGateway, setCheckingGateway] = useState(true);
+  const [unavailableMessage, setUnavailableMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    void getPublicPaymentSettings().then((s) => {
+      if (!mounted) return;
+      setGatewayEnabled(s.upi_direct_enabled);
+      setUnavailableMessage(
+        s.upi_direct_enabled ? null : 'UPI Direct gateway is temporarily unavailable'
+      );
+      setCheckingGateway(false);
+    });
+
+    const handleSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<PaymentGatewaySettings>).detail;
+      if (!mounted || !detail) return;
+      setGatewayEnabled(detail.upi_direct_enabled);
+      setUnavailableMessage(
+        detail.upi_direct_enabled ? null : 'UPI Direct gateway is temporarily unavailable'
+      );
+      setCheckingGateway(false);
+    };
+
+    window.addEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    return () => {
+      mounted = false;
+      window.removeEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    };
+  }, []);
 
   // UPI deep links (upi://) only resolve where a UPI app intent handler
   // is registered — Android/iOS. On desktop (macOS included) the scheme
@@ -191,8 +228,20 @@ export default function UpiDirectCheckoutButton({
   const handleClick = async () => {
     setPhase('creating');
     setAttempts(0);
+    setUnavailableMessage(null);
     resetProofState();
     try {
+      // Refresh gateway status on modal/session open so admin disable takes effect immediately
+      const latestSettings = await getPublicPaymentSettings();
+      setGatewayEnabled(latestSettings.upi_direct_enabled);
+      if (!latestSettings.upi_direct_enabled) {
+        const msg = 'UPI Direct gateway is temporarily unavailable';
+        setPhase('idle');
+        setUnavailableMessage(msg);
+        onError?.(msg);
+        return;
+      }
+
       const { data: paymentData, error: paymentError } = await supabase.functions.invoke(
         'create-upi-intent-payment',
         {
@@ -206,7 +255,17 @@ export default function UpiDirectCheckoutButton({
         }
       );
       if (paymentError || !paymentData?.paymentId) {
-        throw new Error(paymentError?.message ?? 'Could not start UPI payment.');
+        const errMsg = paymentError
+          ? await extractEdgeFunctionError(
+              paymentError,
+              (paymentData as { error?: string } | null)?.error || 'Could not start UPI payment.'
+            )
+          : (paymentData as { error?: string } | null)?.error || 'Could not start UPI payment.';
+        if (/temporarily unavailable|disabled/i.test(errMsg)) {
+          setGatewayEnabled(false);
+          setUnavailableMessage(errMsg);
+        }
+        throw new Error(errMsg);
       }
       const created = paymentData as CreateUpiResponse;
       setSession(created);
@@ -470,10 +529,17 @@ export default function UpiDirectCheckoutButton({
 
   return (
     <div className={className ? 'grid gap-3 ' + className : 'grid gap-3'}>
-      {!session && (
+      {!session && (!gatewayEnabled || unavailableMessage) && (
+        <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+          <span>{unavailableMessage || 'UPI Direct gateway is temporarily unavailable'}</span>
+        </div>
+      )}
+
+      {!session && gatewayEnabled && (
         <button
           onClick={handleClick}
-          disabled={disabled || phase === 'creating'}
+          disabled={disabled || checkingGateway || phase === 'creating' || !gatewayEnabled}
           className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-700 px-5 py-4 text-sm font-bold text-white hover:shadow-glow transition-shadow disabled:opacity-70 disabled:cursor-not-allowed"
         >
           {phase === 'creating' ? (

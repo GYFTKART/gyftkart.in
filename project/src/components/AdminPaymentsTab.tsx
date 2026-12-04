@@ -21,6 +21,13 @@ import { useAdminAuth } from '@/context/AdminAuthContext';
 import { useToast } from '@/components/Toast';
 import { OrderInvoiceModal } from '@/components/OrderInvoiceModal';
 import { extractInvoiceItems, type InvoiceData } from '@/lib/invoice';
+import {
+  DEFAULT_PAYMENT_SETTINGS,
+  SETTINGS_UPDATED_EVENT,
+  getAdminPaymentSettings,
+  saveAdminPaymentSettings,
+  type PaymentGatewaySettings,
+} from '@/lib/paymentSettings';
 
 type UpSession = {
 
@@ -174,6 +181,97 @@ export default function AdminPaymentsTab() {
   // Invoice modal state
   const [selectedInvoice, setSelectedInvoice] = useState<InvoiceData | null>(null);
   const [isInvoiceOpen, setIsInvoiceOpen] = useState(false);
+
+  // UPI Direct gateway ON/OFF toggle state
+  const [gatewaySettings, setGatewaySettings] = useState<PaymentGatewaySettings>(DEFAULT_PAYMENT_SETTINGS);
+  const [gatewaySettingsLoading, setGatewaySettingsLoading] = useState(true);
+  const [togglingGateway, setTogglingGateway] = useState(false);
+  const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+
+  const loadGatewaySettings = useCallback(async () => {
+    setGatewaySettingsLoading(true);
+    try {
+      const current = authRef.current;
+      const loaded = await getAdminPaymentSettings(
+        current
+          ? { userId: current.userId, token: current.token, refreshToken: current.refreshToken }
+          : undefined
+      );
+      setGatewaySettings(loaded);
+    } catch (err) {
+      console.error('Failed to load gateway settings:', err);
+    } finally {
+      setGatewaySettingsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGatewaySettings();
+
+    const handleSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<PaymentGatewaySettings>).detail;
+      if (detail) {
+        setGatewaySettings((prev) => ({ ...prev, ...detail }));
+      }
+    };
+    window.addEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    return () => {
+      window.removeEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    };
+  }, [loadGatewaySettings, authSession?.userId]);
+
+  const applyUpiDirectToggle = async (nextEnabled: boolean) => {
+    const current = authRef.current;
+    if (!current?.token) {
+      push('Admin session expired — please sign in again and retry.', 'error');
+      return;
+    }
+    setTogglingGateway(true);
+    try {
+      const adminCreds = {
+        userId: current.userId,
+        token: current.token,
+        refreshToken: current.refreshToken,
+      };
+      // Fetch latest full row first so we never clobber Razorpay keys or wallet flag
+      const latest = await getAdminPaymentSettings(adminCreds);
+      const nextSettings: PaymentGatewaySettings = {
+        ...latest,
+        upi_direct_enabled: nextEnabled,
+      };
+      const res = await saveAdminPaymentSettings(nextSettings, adminCreds);
+      if (!res.success) {
+        push(res.error || 'Failed to update UPI Direct gateway status.', 'error');
+        setMessage({
+          kind: 'err',
+          text: res.error || 'Failed to update UPI Direct gateway status.',
+        });
+        return;
+      }
+      setGatewaySettings(nextSettings);
+      setConfirmDisableOpen(false);
+      const statusMsg = nextEnabled
+        ? 'UPI Direct gateway is now ACTIVE for Checkout and Wallet Top-Up.'
+        : 'UPI Direct gateway has been DISABLED. Existing pending transactions remain actionable.';
+      push(statusMsg, 'success');
+      setMessage({ kind: 'ok', text: statusMsg });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to update gateway status.';
+      push(errMsg, 'error');
+      setMessage({ kind: 'err', text: errMsg });
+    } finally {
+      setTogglingGateway(false);
+    }
+  };
+
+  const handleToggleGatewayClick = () => {
+    if (gatewaySettingsLoading || togglingGateway) return;
+    if (gatewaySettings.upi_direct_enabled) {
+      setConfirmDisableOpen(true);
+    } else {
+      void applyUpiDirectToggle(true);
+    }
+  };
 
   const handleOpenInvoice = (s: UpSession) => {
     const amountRs = Number(s.amount_paise) / 100;
@@ -1131,16 +1229,65 @@ export default function AdminPaymentsTab() {
             <Smartphone className="h-4 w-4 text-emerald-600" /> UPI Direct Payments
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Confirm a session when you've verified the credit in your bank against the customer's UTR. razorpay stays the default; this only applies to "UPI Direct" sessions.
+            Confirm a session when you've verified the credit in your bank against the customer's UTR. Toggle the gateway ON/OFF anytime; pending sessions remain actionable.
           </p>
         </div>
-        <button
-          onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 rounded-lg border border-slate-200 px-3 py-1.5"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
-        </button>
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-1.5">
+            <span className="text-xs font-semibold text-slate-700">UPI Direct Gateway:</span>
+            {gatewaySettingsLoading ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-bold text-slate-500">
+                <Loader2 className="h-3 w-3 animate-spin" /> Loading
+              </span>
+            ) : gatewaySettings.upi_direct_enabled ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-700">
+                <CheckCircle2 className="h-3 w-3" /> Active
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-bold text-rose-700">
+                <XCircle className="h-3 w-3" /> Disabled
+              </span>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={gatewaySettings.upi_direct_enabled}
+              aria-label="Toggle UPI Direct Gateway"
+              disabled={gatewaySettingsLoading || togglingGateway}
+              onClick={handleToggleGatewayClick}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-1 disabled:opacity-50 disabled:cursor-not-allowed ${
+                gatewaySettings.upi_direct_enabled ? 'bg-emerald-600' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                  gatewaySettings.upi_direct_enabled ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+          <button
+            onClick={() => {
+              void load();
+              void loadGatewaySettings();
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 rounded-lg border border-slate-200 px-3 py-1.5"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading || gatewaySettingsLoading ? 'animate-spin' : ''}`} /> Refresh
+          </button>
+        </div>
       </div>
+
+      {!gatewaySettingsLoading && !gatewaySettings.upi_direct_enabled && (
+        <div className="mt-3 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50/80 px-3.5 py-2.5 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+          <div>
+            <span className="font-bold">UPI Direct Gateway is currently DISABLED.</span>{' '}
+            Customers cannot start new UPI Direct payments on Checkout or Wallet Top-Up. Existing pending transactions below remain fully actionable for verification, confirmation, reversion, reopening, or rejection.
+          </div>
+        </div>
+      )}
 
       {/* Daily stats bar (all proof-bearing sessions of today — day stats, not table stats) */}
       <div className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-4 lg:grid-cols-7">
@@ -2078,6 +2225,74 @@ export default function AdminPaymentsTab() {
                   <>
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Confirm Approval
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Disable UPI Direct confirmation modal */}
+      {confirmDisableOpen && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-slate-900/50 p-4"
+          onClick={() => !togglingGateway && setConfirmDisableOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl animate-scale-in"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="grid h-10 w-10 place-items-center rounded-xl bg-rose-100 text-rose-700">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Disable UPI Direct Gateway?</h3>
+                  <p className="text-[11px] text-slate-500">Immediate change across customer Checkout &amp; Wallet</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDisableOpen(false)}
+                disabled={togglingGateway}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-slate-600">
+              Turning OFF UPI Direct will immediately hide/disable UPI Direct at Checkout and Wallet Top-Up for all users and block new payment sessions on the backend.
+            </p>
+            <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] font-medium text-amber-900">
+              Existing pending transactions in this table remain accessible so you can still verify, confirm, revert, reopen, or reject them.
+            </p>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDisableOpen(false)}
+                disabled={togglingGateway}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void applyUpiDirectToggle(false)}
+                disabled={togglingGateway}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {togglingGateway ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Disabling...
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-3.5 w-3.5" /> Yes, Disable UPI Direct
                   </>
                 )}
               </button>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowLeftRight,
   ArrowUpRight,
@@ -12,6 +13,12 @@ import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/context/CustomerAuthContext';
 import { inr, inrDecimal, formatDateTime } from '@/lib/format';
 import UpiDirectCheckoutButton from '@/components/UpiDirectCheckoutButton';
+import {
+  DEFAULT_PAYMENT_SETTINGS,
+  SETTINGS_UPDATED_EVENT,
+  getPublicPaymentSettings,
+  type PaymentGatewaySettings,
+} from '@/lib/paymentSettings';
 
 type WalletRow = {
   balance: number | string;
@@ -118,6 +125,37 @@ export default function WalletLedgerPanel() {
   const [topupsLoading, setTopupsLoading] = useState(false);
   // Dual-tab toggle: which of the two wallet tables renders.
   const [walletTab, setWalletTab] = useState<'topups' | 'ledger'>('topups');
+  const [paymentSettings, setPaymentSettings] = useState<PaymentGatewaySettings>(DEFAULT_PAYMENT_SETTINGS);
+  const [gatewayLoading, setGatewayLoading] = useState(true);
+
+  const loadGatewaySettings = useCallback(async () => {
+    setGatewayLoading(true);
+    try {
+      const settings = await getPublicPaymentSettings();
+      setPaymentSettings(settings);
+    } finally {
+      setGatewayLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGatewaySettings();
+
+    const handleSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<PaymentGatewaySettings>).detail;
+      if (detail) {
+        setPaymentSettings(detail);
+        setGatewayLoading(false);
+      } else {
+        void loadGatewaySettings();
+      }
+    };
+
+    window.addEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    return () => {
+      window.removeEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    };
+  }, [loadGatewaySettings]);
 
   // Search + status filter + pagination (shared across both tabs; page
   // resets whenever the tab, page size, or status filter changes).
@@ -315,8 +353,14 @@ export default function WalletLedgerPanel() {
 
   const rupees = Number(amountInput);
   const toUpPaise = Math.round(rupees * 100);
+  const upiDirectEnabled = paymentSettings.upi_direct_enabled;
   const topUpValid =
-    Number.isFinite(rupees) && rupees > 0 && toUpPaise >= 1 && toUpPaise <= quotaLeft && toUpPaise <= MONTHLY_TOPUP_CAP_PAISE;
+    upiDirectEnabled &&
+    Number.isFinite(rupees) &&
+    rupees > 0 &&
+    toUpPaise >= 1 &&
+    toUpPaise <= quotaLeft &&
+    toUpPaise <= MONTHLY_TOPUP_CAP_PAISE;
 
   return (
     <div id="wallet" className="scroll-mt-24 space-y-6">
@@ -328,7 +372,10 @@ export default function WalletLedgerPanel() {
               <Wallet className="h-3.5 w-3.5" /> GyftKart Wallet
             </span>
             <button
-              onClick={() => void loadWallet()}
+              onClick={() => {
+                void loadWallet();
+                void loadGatewaySettings();
+              }}
               disabled={loading}
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold hover:bg-white/10 disabled:opacity-60"
             >
@@ -362,13 +409,13 @@ export default function WalletLedgerPanel() {
               step="1"
               inputMode="decimal"
               value={amountInput}
-              disabled={!authSession?.token}
+              disabled={!authSession?.token || !upiDirectEnabled || gatewayLoading}
               onChange={(e) => {
                 setAmountInput(e.target.value);
                 setAmountError(null);
               }}
               placeholder="e.g. 500"
-              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-semibold outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100"
+              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-semibold outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed"
             />
           </label>
           <p className="mt-1.5 text-[11px] text-slate-500">
@@ -376,7 +423,21 @@ export default function WalletLedgerPanel() {
             {' '}(cap of ₹10,000/month)
           </p>
           {amountError && <p className="mt-1 text-[11px] font-semibold text-rose-600">{amountError}</p>}
-          {!authSession?.token ? (
+          {gatewayLoading ? (
+            <p className="mt-3 flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 text-[11px] font-medium text-slate-500">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking UPI Direct availability…
+            </p>
+          ) : !upiDirectEnabled ? (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+              <div>
+                <p className="font-bold">UPI Direct top-up is temporarily unavailable</p>
+                <p className="mt-0.5 text-[11px] text-rose-700">
+                  Adding wallet balance via UPI Direct is currently disabled. Existing pending top-up requests below will continue to be processed normally.
+                </p>
+              </div>
+            </div>
+          ) : !authSession?.token ? (
             <p className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-700">
               Sign in to add balance.
             </p>

@@ -11,7 +11,7 @@
 
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-import { buildUpiUri, rupeesToPaise } from '../_shared/upi-direct.js';
+import { buildUpiUri, checkUpiDirectAvailability, rupeesToPaise } from '../_shared/upi-direct.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -76,6 +76,21 @@ serve(async (req) => {
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     );
+
+    // Gateway toggle guard: block new UPI Direct sessions when disabled by admin
+    const { data: gatewaySettings, error: gatewayErr } = await admin
+      .from('payment_gateway_settings')
+      .select('upi_direct_enabled')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    const gatewayAvailability = checkUpiDirectAvailability(gatewaySettings, gatewayErr);
+    if (!gatewayAvailability.enabled) {
+      if (gatewayErr) {
+        console.error('payment_gateway_settings check failed:', gatewayErr);
+      }
+      return jsonResponse({ error: gatewayAvailability.error }, gatewayAvailability.status);
+    }
 
     // Intent-time quota check: the SECURITY DEFINER wallet RPC must not
     // see a top-up slip past the ₹10,000/month cap at confirm time.

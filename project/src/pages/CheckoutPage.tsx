@@ -13,6 +13,7 @@ import {
   Copy,
   Loader2,
   Wallet as WalletIcon,
+  AlertTriangle,
 } from 'lucide-react';
 import { FunctionsHttpError } from '@supabase/supabase-js';
 import { useCart } from '@/context/CartContext';
@@ -31,6 +32,7 @@ import {
   DEFAULT_PAYMENT_SETTINGS,
   SETTINGS_UPDATED_EVENT,
 } from '@/lib/paymentSettings';
+import { resolveCheckoutGateway } from '@/lib/paymentGatewayPolicy';
 
 type Step = 'review' | 'pay' | 'success';
 type Gateway = 'upi' | 'wallet' | 'razorpay';
@@ -64,14 +66,14 @@ export default function CheckoutPage() {
   const count = isBuyNow ? (buyNowItem as CartItem).quantity : cartCount;
 
   const [step, setStep] = useState<Step>('review');
-  const [gateway, setGateway] = useState<Gateway>('upi');
+  const [gateway, setGateway] = useState<Gateway | null>('upi');
   const [paymentSettings, setPaymentSettings] = useState<PaymentGatewaySettings>(DEFAULT_PAYMENT_SETTINGS);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [copied, setCopied] = useState<string | null>(null);
   const [buyerName, setBuyerName] = useState('');
   const [buyerEmail, setBuyerEmail] = useState('');
 
-  // Load public payment gateway configuration
+  // Load public payment gateway configuration (on mount and when entering Payment step)
   useEffect(() => {
     let mounted = true;
     void getPublicPaymentSettings().then((s) => {
@@ -92,12 +94,24 @@ export default function CheckoutPage() {
     };
   }, []);
 
-  // Ensure only enabled gateways can be selected
   useEffect(() => {
-    if (gateway === 'razorpay' && !paymentSettings.razorpay_enabled) {
-      setGateway('upi');
+    if (step !== 'pay') return;
+    let mounted = true;
+    void getPublicPaymentSettings().then((s) => {
+      if (mounted) setPaymentSettings(s);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [step]);
+
+  // Ensure only enabled gateways can be selected (auto-fallback if UPI Direct or Razorpay is disabled)
+  useEffect(() => {
+    const resolved = resolveCheckoutGateway(gateway, paymentSettings, Boolean(session?.token));
+    if (resolved !== gateway) {
+      setGateway(resolved);
     }
-  }, [gateway, paymentSettings.razorpay_enabled]);
+  }, [gateway, paymentSettings, session?.token]);
 
   // Sender details ("Your details") used to be a visible form — now we
   // just pull them from the logged-in session automatically.
@@ -384,7 +398,9 @@ export default function CheckoutPage() {
                           ? 'Powered by UPI Direct · 0% gateway fees'
                           : gateway === 'wallet'
                           ? 'Powered by GyftKart Digital Wallet'
-                          : 'Powered by Razorpay'}
+                          : gateway === 'razorpay'
+                          ? 'Powered by Razorpay'
+                          : 'Payment options status'}
                       </p>
                     </div>
                   </div>
@@ -394,8 +410,10 @@ export default function CheckoutPage() {
                       "You'll scan a UPI QR or open your preferred UPI app (GPay, PhonePe, Paytm, BHIM) and confirm with your 12-digit UTR reference."
                     ) : gateway === 'wallet' ? (
                       "Pay directly and instantly using your GyftKart wallet balance."
-                    ) : (
+                    ) : gateway === 'razorpay' ? (
                       "You'll be able to choose card or net banking in the next step — Razorpay's secure checkout window handles that for you."
+                    ) : (
+                      "No active payment gateway is currently available. Please try again later."
                     )}
                   </div>
 
@@ -441,54 +459,72 @@ export default function CheckoutPage() {
 
                 {step === 'pay' && (
                   <div className="mt-5">
-                    {/* Gateway selector — UPI Direct & Wallet Balance active; Razorpay only if enabled by admin */}
-                    <div className={`grid gap-2.5 ${paymentSettings.razorpay_enabled ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2'}`}>
-                      {/* 1. UPI Direct */}
-                      <button
-                        type="button"
-                        onClick={() => setGateway('upi')}
-                        disabled={!upiDirectReady}
-                        title={upiDirectReady ? undefined : 'Direct UPI is not enabled yet'}
-                        className={`rounded-2xl border p-3 text-left transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
-                          gateway === 'upi'
-                            ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
-                            : 'border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <p className="text-xs font-bold text-slate-900">UPI Direct</p>
-                          <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700">0% fee</span>
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-slate-500">QR · GPay · PhonePe · Paytm</p>
-                      </button>
+                    {!upiDirectReady && (
+                      <div className="mb-3 flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" />
+                        <span>
+                          <strong>UPI Direct</strong> is temporarily unavailable. Please use another payment method below.
+                        </span>
+                      </div>
+                    )}
+                    {/* Gateway selector — UPI Direct, Wallet Balance & Razorpay rendered according to admin settings */}
+                    <div
+                      className={`grid gap-2.5 ${
+                        [upiDirectReady, paymentSettings.wallet_enabled, paymentSettings.razorpay_enabled].filter(Boolean).length >= 3
+                          ? 'grid-cols-1 sm:grid-cols-3'
+                          : [upiDirectReady, paymentSettings.wallet_enabled, paymentSettings.razorpay_enabled].filter(Boolean).length === 2
+                          ? 'grid-cols-1 sm:grid-cols-2'
+                          : 'grid-cols-1'
+                      }`}
+                    >
+                      {/* 1. UPI Direct (hidden when disabled by admin) */}
+                      {upiDirectReady && (
+                        <button
+                          type="button"
+                          onClick={() => setGateway('upi')}
+                          className={`rounded-2xl border p-3 text-left transition-all ${
+                            gateway === 'upi'
+                              ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
+                              : 'border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <p className="text-xs font-bold text-slate-900">UPI Direct</p>
+                            <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700">0% fee</span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-500">QR · GPay · PhonePe · Paytm</p>
+                        </button>
+                      )}
 
                       {/* 2. GyftKart Wallet */}
-                      <button
-                        type="button"
-                        onClick={() => setGateway('wallet')}
-                        disabled={!session?.token}
-                        title={session?.token ? undefined : 'Sign in to use your GyftKart Wallet'}
-                        className={`rounded-2xl border p-3 text-left transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
-                          gateway === 'wallet'
-                            ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
-                            : 'border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        <p className="text-xs font-bold text-slate-900">GyftKart Wallet</p>
-                        <p className="mt-0.5 text-[11px]">
-                          {walletCanPay ? (
-                            <span className="text-emerald-700 font-semibold">Balance {inrDecimal(walletBalance! / 100)}</span>
-                          ) : (
-                            <Link
-                              to="/wallet"
-                              className="font-semibold text-amber-700 hover:underline"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              Low Balance — Add Money
-                            </Link>
-                          )}
-                        </p>
-                      </button>
+                      {paymentSettings.wallet_enabled && (
+                        <button
+                          type="button"
+                          onClick={() => setGateway('wallet')}
+                          disabled={!session?.token}
+                          title={session?.token ? undefined : 'Sign in to use your GyftKart Wallet'}
+                          className={`rounded-2xl border p-3 text-left transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+                            gateway === 'wallet'
+                              ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
+                              : 'border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <p className="text-xs font-bold text-slate-900">GyftKart Wallet</p>
+                          <p className="mt-0.5 text-[11px]">
+                            {walletCanPay ? (
+                              <span className="text-emerald-700 font-semibold">Balance {inrDecimal(walletBalance! / 100)}</span>
+                            ) : (
+                              <Link
+                                to="/wallet"
+                                className="font-semibold text-amber-700 hover:underline"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                Low Balance — Add Money
+                              </Link>
+                            )}
+                          </p>
+                        </button>
+                      )}
 
                       {/* 3. Razorpay (ONLY if enabled in Admin Settings) */}
                       {paymentSettings.razorpay_enabled && (
@@ -507,21 +543,21 @@ export default function CheckoutPage() {
                       )}
                     </div>
 
-                    {gateway === 'upi' ? (
+                    {gateway === 'upi' && upiDirectReady ? (
                       <div className="mt-3">
                         <UpiDirectCheckoutButton
                           amount={total}
                           items={items}
                           buyerName={buyerName}
                           buyerEmail={buyerEmail}
-                          disabled={!validBuyer}
+                          disabled={!validBuyer || !upiDirectReady}
                           onSuccess={handlePaymentSuccess}
                           onError={handlePaymentError}
-                          onCancel={() => setGateway('upi')}
+                          onCancel={() => setGateway(upiDirectReady ? 'upi' : resolveCheckoutGateway(null, paymentSettings, Boolean(session?.token)))}
                           label={`Pay ${inr(total)}`}
                         />
                       </div>
-                    ) : gateway === 'wallet' ? (
+                    ) : gateway === 'wallet' && paymentSettings.wallet_enabled ? (
                       <div className="mt-3 rounded-2xl border border-emerald-100 bg-emerald-50/50 p-5">
                         {!session?.token ? (
                           <p className="text-xs font-semibold text-amber-700">

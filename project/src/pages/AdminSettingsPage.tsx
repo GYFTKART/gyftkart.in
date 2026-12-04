@@ -25,6 +25,7 @@ import {
   saveAdminPaymentSettings,
   type PaymentGatewaySettings,
   DEFAULT_PAYMENT_SETTINGS,
+  SETTINGS_UPDATED_EVENT,
 } from '@/lib/paymentSettings';
 
 export default function AdminSettingsPage() {
@@ -39,6 +40,9 @@ export default function AdminSettingsPage() {
 
   const [settings, setSettings] = useState<PaymentGatewaySettings>(DEFAULT_PAYMENT_SETTINGS);
 
+  const adminRef = useRef(admin);
+  adminRef.current = admin;
+
   useEffect(() => {
     if (searchParams.get('gateway') === 'razorpay' && razorpayRef.current) {
       razorpayRef.current.scrollIntoView({ behavior: 'smooth' });
@@ -48,7 +52,10 @@ export default function AdminSettingsPage() {
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await getAdminPaymentSettings();
+      const cur = adminRef.current;
+      const data = await getAdminPaymentSettings(
+        cur ? { userId: cur.userId, token: cur.token, refreshToken: cur.refreshToken } : undefined
+      );
       setSettings(data);
     } catch (err) {
       console.error('Failed to load payment settings:', err);
@@ -60,13 +67,28 @@ export default function AdminSettingsPage() {
 
   useEffect(() => {
     void loadSettings();
+
+    const handleSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<PaymentGatewaySettings>).detail;
+      if (detail) {
+        setSettings((prev) => ({ ...prev, ...detail }));
+      }
+    };
+    window.addEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    return () => {
+      window.removeEventListener(SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    };
   }, [loadSettings]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const res = await saveAdminPaymentSettings(settings);
+      const cur = adminRef.current;
+      const res = await saveAdminPaymentSettings(
+        settings,
+        cur ? { userId: cur.userId, token: cur.token, refreshToken: cur.refreshToken } : undefined
+      );
       if (res.success) {
         push('Payment gateway settings saved successfully.', 'success');
       } else {
@@ -133,12 +155,18 @@ export default function AdminSettingsPage() {
           {/* 1. UPI Direct Card */}
           <div className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-card relative overflow-hidden">
             <div className="flex items-center justify-between mb-3">
-              <div className="grid place-items-center h-9 w-9 rounded-xl bg-emerald-50 text-emerald-700">
+              <div className={`grid place-items-center h-9 w-9 rounded-xl ${settings.upi_direct_enabled ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
                 <QrCode className="h-5 w-5" />
               </div>
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
-                <CheckCircle2 className="h-3 w-3" /> ACTIVE · DEFAULT
-              </span>
+              {settings.upi_direct_enabled ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" /> ACTIVE · DEFAULT
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2.5 py-0.5 text-[11px] font-bold text-rose-700">
+                  <XCircle className="h-3 w-3 text-rose-500" /> DISABLED / INACTIVE
+                </span>
+              )}
             </div>
             <h3 className="font-display text-sm font-bold text-slate-900">UPI Direct (QR &amp; UTR)</h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
@@ -146,7 +174,17 @@ export default function AdminSettingsPage() {
             </p>
             <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-[11px]">
               <span className="text-slate-400 font-medium">Customer Checkout:</span>
-              <span className="font-bold text-emerald-700">Always Visible</span>
+              <div className="flex items-center gap-2">
+                <span className={`font-bold ${settings.upi_direct_enabled ? 'text-emerald-700' : 'text-rose-600'}`}>
+                  {settings.upi_direct_enabled ? 'Visible to Customers' : 'Hidden from Checkout'}
+                </span>
+                <Link
+                  to="/admin/upi-direct"
+                  className="font-semibold text-brand-700 hover:underline"
+                >
+                  Manage
+                </Link>
+              </div>
             </div>
           </div>
 

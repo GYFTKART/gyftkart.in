@@ -145,3 +145,26 @@ export function buildUpiUri({ vpa, payeeName, amountPaise, note }) {
   if (note) params.set('tn', note.slice(0, 48));
   return `upi://pay?${params.toString()}`;
 }
+
+/**
+ * Evaluates the payment_gateway_settings row before creating a new UPI Direct
+ * payment session. Returns 503 when disabled or unreadable.
+ * @returns {{ enabled: boolean, status: number, error?: string }}
+ */
+export function checkUpiDirectAvailability(gatewaySettingsRow, queryError = null) {
+  if (queryError) {
+    return {
+      enabled: false,
+      status: 503,
+      error: 'Unable to verify payment gateway availability',
+    };
+  }
+  if (gatewaySettingsRow && gatewaySettingsRow.upi_direct_enabled === false) {
+    return {
+      enabled: false,
+      status: 503,
+      error: 'UPI Direct gateway is temporarily unavailable',
+    };
+  }
+  return { enabled: true, status: 200 };
+}
