@@ -1,5 +1,6 @@
 import { Link, NavLink, useNavigate, useLocation } from 'react-router-dom';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Gift,
   Search,
@@ -178,7 +179,7 @@ export default function Navbar() {
     setSearchOpen(false);
   };
 
-  const resetFormState = () => {
+  const resetFormState = useCallback(() => {
     setName('');
     setEmail('');
     setPhone('');
@@ -187,7 +188,7 @@ export default function Navbar() {
     setFormError('');
     setForgotEmail('');
     setForgotSent(false);
-  };
+  }, []);
 
   const openLogin = () => {
     resetFormState();
@@ -203,10 +204,21 @@ export default function Navbar() {
     setMobileOpen(false);
   };
 
-  const closeModal = () => {
+  const closeModal = useCallback(() => {
     setShowLoginModal(false);
     resetFormState();
-  };
+  }, [resetFormState]);
+
+  useEffect(() => {
+    if (!showLoginModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showLoginModal, closeModal]);
 
   const switchMode = (mode: AuthMode) => {
     setFormError('');
@@ -321,11 +333,12 @@ export default function Navbar() {
   const firstName = session?.name?.split(' ')[0] ?? '';
 
   return (
-    <header
-      className={`fixed top-0 inset-x-0 z-[100] transition-all duration-300 ${
-        scrolled ? 'glass shadow-soft border-b border-slate-100/70' : 'bg-transparent'
-      }`}
-    >
+    <>
+      <header
+        className={`fixed top-0 inset-x-0 z-[100] transition-all duration-300 ${
+          scrolled ? 'glass shadow-soft border-b border-slate-100/70' : 'bg-transparent'
+        }`}
+      >
       {/* Success toast */}
       {toast && (
         <div className="fixed top-4 left-1/2 -translate-y-0 -translate-x-1/2 z-[999] flex items-center justify-center bg-slate-900 text-white px-6 py-3 rounded-2xl shadow-xl space-x-2 animate-bounce-in">
@@ -634,26 +647,33 @@ export default function Navbar() {
           )}
         </div>
       </div>
+      </header>
 
-      {/* Login / Signup / Forgot password modal */}
-      {showLoginModal && (
-        <div
-          className="fixed inset-0 z-[200] flex items-center justify-center px-4"
-          role="dialog"
-          aria-modal="true"
-        >
+      {/* Login / Signup / Forgot password modal (portaled to document.body outside header stacking context) */}
+      {showLoginModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm animate-fade-in"
-            onClick={closeModal}
-          />
-          <div className="relative w-full max-w-md rounded-3xl bg-white shadow-card p-6 sm:p-8 animate-pop">
-            <button
-              onClick={closeModal}
-              className="absolute top-4 right-4 grid place-items-center h-9 w-9 rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
-              aria-label="Close dialog"
+            className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeModal();
+              }
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="relative w-full max-w-md my-auto bg-white rounded-2xl shadow-2xl p-6 sm:p-8 animate-pop"
             >
-              <X className="h-4 w-4" />
-            </button>
+              <button
+                type="button"
+                onClick={closeModal}
+                className="absolute top-4 right-4 grid place-items-center h-9 w-9 rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+                aria-label="Close dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
 
             {/* ---------- FORGOT PASSWORD VIEW ---------- */}
             {authMode === 'forgot' ? (
@@ -837,6 +857,7 @@ export default function Navbar() {
                 <p className="mt-5 text-center text-sm text-slate-500">
                   {authMode === 'signup' ? 'Already have an account?' : "Don't have an account?"}{' '}
                   <button
+                    type="button"
                     onClick={() => switchMode(authMode === 'signup' ? 'login' : 'signup')}
                     className="font-semibold text-brand-700 hover:text-brand-800"
                   >
@@ -845,9 +866,10 @@ export default function Navbar() {
                 </p>
               </>
             )}
-          </div>
-        </div>
-      )}
-    </header>
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
   );
 }
