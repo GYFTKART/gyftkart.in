@@ -262,6 +262,7 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
 
     const next: AdminSessionCache = { email, userId, token, refreshToken };
     cacheAdminSession(next);
+    adminRef.current = next;
     setAdmin(next);
   }, []);
 

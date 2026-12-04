@@ -91,7 +91,7 @@ serve(async (req) => {
       return jsonResponse({ error: 'Payment session not found' }, 404);
     }
 
-    if (session.status !== 'SUCCESS') {
+    if (!['SUCCESS', 'CONFIRMED', 'SUCCESS-manual'].includes(session.status)) {
       return jsonResponse(
         { error: `Session is not confirmed (current status: ${session.status})` },
         400

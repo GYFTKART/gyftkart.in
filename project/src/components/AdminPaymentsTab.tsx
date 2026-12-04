@@ -18,6 +18,18 @@ import {
 import { supabase } from '@/lib/supabase';
 import { inr, formatDateTime } from '@/lib/format';
 import { useAdminAuth } from '@/context/AdminAuthContext';
+import { ADMIN_SESSION_STORAGE_KEY } from '@/lib/adminPasswordReset';
+import {
+  applyConfirmResultToSessions,
+  applyRejectResultToSessions,
+  applyReopenResultToSessions,
+  applyRevertResultToSessions,
+  computeUpiDailyStats,
+  isJwtUsable,
+  reconcileReloadedSessions,
+  type ReloadSessionsOutcome,
+  type UpiPaymentSession,
+} from '@/lib/upiDirectAdminState';
 import { useToast } from '@/components/Toast';
 import { OrderInvoiceModal } from '@/components/OrderInvoiceModal';
 import { extractInvoiceItems, type InvoiceData } from '@/lib/invoice';
@@ -29,25 +41,7 @@ import {
   type PaymentGatewaySettings,
 } from '@/lib/paymentSettings';
 
-type UpSession = {
-
-  id: string;
-  order_id: string;
-  user_id: string;
-  amount_paise: number | string;
-  status: string;
-  bank_ref: string | null;
-  verification_level: string | null;
-  buyer: { name?: string; email?: string } | null;
-  items: unknown[] | null;
-  category: string;
-  customer_utr: string | null;
-  proof_path: string | null;
-  admin_remark: string | null;
-  created_at: string;
-  expires_at: string;
-  completed_at: string | null;
-};
+type UpSession = UpiPaymentSession;
 
 const statusStyle: Record<string, string> = {
   SUCCESS: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
@@ -77,18 +71,38 @@ const FETCH_CAP = 500;
 const topupRef = (s: Pick<UpSession, 'id'>) => `TOP-${s.id.slice(0, 8).toUpperCase()}`;
 const displayRef = (s: UpSession) => (s.category === 'TOPUP' ? topupRef(s) : s.order_id);
 
-const isLocalToday = (iso: string | null) => {
-  if (!iso) return false;
-  const d = new Date(iso);
-  const now = new Date();
-  return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-};
-
 const localDay = (iso: string | null) => {
   if (!iso) return null;
   const d = new Date(iso);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 };
+
+interface StoredAdminCache {
+  email?: string;
+  userId?: string;
+  token?: string;
+  refreshToken?: string;
+}
+
+function readStoredAdminCache(): StoredAdminCache | null {
+  try {
+    const raw = localStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as StoredAdminCache;
+  } catch {
+    return null;
+  }
+}
+
+function getSupabaseRestConfig() {
+  const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string) || '';
+  const url =
+    rawUrl.startsWith('http://localhost') || rawUrl.startsWith('http://127.0.0.1')
+      ? rawUrl
+      : rawUrl.replace(/^http:\/\//i, 'https://');
+  const anonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string) || '';
+  return { url: url.replace(/\/+$/, ''), anonKey };
+}
 
 // CSV cells must stay single-line: the multiline-JSON trap chokes the
 // escaper and splits rows, so every value is flattened first.
@@ -134,12 +148,13 @@ export default function AdminPaymentsTab() {
   // Admin tokens come from the ISOLATED admin session cache (separate
   // storage key) — a customer sign-in on this tab can never swap the
   // bearer under the confirm/reject calls again (403 'Admins only').
-  const { admin: authSession } = useAdminAuth();
+  const { admin: authSession, loading: authLoading, syncSession } = useAdminAuth();
   const { push } = useToast();
   // Latest admin tokens via ref — lets stable useCallback helpers resolve
   // the CURRENT bearer at call time even after a late context hydration.
   const authRef = useRef(authSession);
   authRef.current = authSession;
+  const inFlightRefreshRef = useRef<Promise<{ token: string; via: 'refresh' | 'cache' } | null> | null>(null);
   const [sessions, setSessions] = useState<UpSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
@@ -300,103 +315,119 @@ export default function AdminPaymentsTab() {
   };
 
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from('upi_payment_sessions')
-        .select('*')
-        .order('created_at', { ascending: false });
-      if (!error && data) {
-        // Exclude any stale or abandoned sessions where the user just viewed the QR code and never submitted their UTR
-        const validSessions = (data as UpSession[]).filter((s) => {
-          const hasUtr = Boolean((s.customer_utr ?? '').trim());
-          const isPending =
-            s.status === 'AWAITING_PAYMENT' ||
-            s.status === 'QR_GENERATED' ||
-            s.status === 'ACTIVE' ||
-            s.status === 'INITIATED' ||
-            s.status === 'PENDING_VERIFICATION';
-          if (isPending && !hasUtr) {
-            return false;
-          }
-          return true;
-        });
-        setSessions(validSessions);
-        setMessage(null);
-      } else if (error) {
-        setMessage({ kind: 'err', text: `Load failed: ${error.message}` });
-      }
-    } catch (err) {
-      console.error('Fetch failed', err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // JWT expiry check (local, no network): decode the payload's `exp`.
-  // A 30s clock-skew margin guards against sending a token that expires
-  // mid-request (the exact shape of the old 'Load failed: JWT expired'.
-  const tokenUsable = (token: string): boolean => {
-    try {
-      const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-      return typeof payload.exp !== 'number' || payload.exp > Date.now() / 1000 + 30;
-    } catch {
-      return true; // unparsable APR — let the server judge, don't fake-fail
-    }
-  };
-
   // The Supabase singleton has persistSession:false and
   // autoRefreshToken:false, and the auth context refreshes only on mount;
   // a tab left open past the ~1h token expiry holds an expired
   // access_token, so tokens are resolved at CALL time:
-  //   1. supabase.auth.refreshSession() with the cached admin refresh
-  //      token — an expired access token self-heals instead of hard-
-  //      failing the load with a red banner.
+  //   1. usable cached/context admin token when not force-refreshing
+  //      (must belong to expected admin userId).
   //   2. supabase.auth.getSession() — the SDK in-memory session, used
   //      ONLY when it belongs to the same admin (a customer session on
   //      the shared singleton is NEVER lifted onto the admin bearer —
   //      that silently mailed a non-admin identity → 403).
-  //   3. the cached admin access token — refused when it has provably
-  //      expired (an expired bearer previously rode the request and
-  //      rendered 'Load failed: JWT expired').
-  const resolveAdminBearer = async (): Promise<{ token: string; via: 'refresh' | 'cache' } | null> => {
-    const current = authRef.current;
-    const refreshToken = current?.refreshToken;
-    if (refreshToken) {
-      try {
-        const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
-        if (error) {
-          // If refresh failed (e.g. 400 bad/stale refresh token), do not fall through or retry invalid token
-          return null;
+  //   3. supabase.auth.refreshSession() with the cached admin refresh
+  //      token (deduplicated via inFlightRefreshRef) — and immediately
+  //      synced back via syncSession(data.session) so rotated tokens
+  //      stay valid across AdminPaymentsTab, AdminAuthContext, and
+  //      localStorage.
+  const resolveAdminBearer = useCallback(
+    async (forceRefresh = false): Promise<{ token: string; via: 'refresh' | 'cache' } | null> => {
+      const current = authRef.current;
+      const stored = readStoredAdminCache();
+      const expectedUserId = current?.userId ?? stored?.userId;
+      const cachedToken = current?.token ?? stored?.token;
+      const refreshToken = current?.refreshToken ?? stored?.refreshToken;
+
+      if (!forceRefresh && cachedToken && isJwtUsable(cachedToken, Date.now() / 1000, expectedUserId)) {
+        return { token: cachedToken, via: 'cache' };
+      }
+
+      if (!forceRefresh) {
+        try {
+          const { data } = await supabase.auth.getSession();
+          const s = data.session;
+          if (
+            s?.user?.id &&
+            expectedUserId &&
+            s.user.id === expectedUserId &&
+            isJwtUsable(s.access_token, Date.now() / 1000, expectedUserId)
+          ) {
+            authRef.current = {
+              email: s.user.email ?? current?.email ?? stored?.email ?? '',
+              userId: s.user.id,
+              token: s.access_token,
+              refreshToken: s.refresh_token || refreshToken || '',
+            };
+            syncSession(s);
+            return { token: s.access_token, via: 'cache' };
+          }
+        } catch {
+          /* session read rejections fall through to refresh */
         }
-        const fresh = data.session?.access_token;
-        if (fresh && tokenUsable(fresh)) return { token: fresh, via: 'refresh' };
-      } catch {
-        return null;
       }
-    }
-    try {
-      const { data } = await supabase.auth.getSession();
-      const s = data.session;
-      if (
-        s?.user?.id &&
-        current?.userId &&
-        s.user.id === current.userId &&
-        tokenUsable(s.access_token)
-      ) {
-        return { token: s.access_token, via: 'cache' };
+
+      if (refreshToken) {
+        if (inFlightRefreshRef.current) {
+          return inFlightRefreshRef.current;
+        }
+        const refreshPromise = (async (): Promise<{ token: string; via: 'refresh' | 'cache' } | null> => {
+          try {
+            const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
+            if (error || !data.session?.access_token) {
+              // Another context/tab may have already rotated the token into localStorage.
+              const latest = readStoredAdminCache();
+              if (
+                latest?.token &&
+                latest.refreshToken &&
+                latest.refreshToken !== refreshToken &&
+                isJwtUsable(latest.token, Date.now() / 1000, expectedUserId)
+              ) {
+                authRef.current = {
+                  email: latest.email ?? current?.email ?? '',
+                  userId: latest.userId ?? expectedUserId ?? '',
+                  token: latest.token,
+                  refreshToken: latest.refreshToken,
+                };
+                return { token: latest.token, via: 'cache' };
+              }
+              return null;
+            }
+            const refreshedSession = data.session;
+            if (
+              expectedUserId &&
+              refreshedSession.user?.id &&
+              refreshedSession.user.id !== expectedUserId
+            ) {
+              return null;
+            }
+            const fresh = refreshedSession.access_token;
+            if (!isJwtUsable(fresh, Date.now() / 1000, expectedUserId)) {
+              return null;
+            }
+            authRef.current = {
+              email: refreshedSession.user?.email ?? current?.email ?? stored?.email ?? '',
+              userId: refreshedSession.user?.id ?? expectedUserId ?? '',
+              token: fresh,
+              refreshToken: refreshedSession.refresh_token || refreshToken,
+            };
+            syncSession(refreshedSession);
+            return { token: fresh, via: 'refresh' };
+          } catch {
+            return null;
+          } finally {
+            inFlightRefreshRef.current = null;
+          }
+        })();
+        inFlightRefreshRef.current = refreshPromise;
+        return refreshPromise;
       }
-    } catch {
-      /* session read rejections fall through to the cached token */
-    }
-    const cached = current?.token;
-    return cached && tokenUsable(cached) ? { token: cached, via: 'cache' } : null;
-  };
+
+      return cachedToken && isJwtUsable(cachedToken, Date.now() / 1000, expectedUserId)
+        ? { token: cachedToken, via: 'cache' }
+        : null;
+    },
+    [syncSession]
+  );
 
   // Direct-transport debug (god-directed): makes the human's next console
   // contact decisive. The token itself is never logged in full.
@@ -408,6 +439,193 @@ export default function AdminPaymentsTab() {
     );
   };
 
+  const restRequest = useCallback(
+    async (
+      path: string,
+      init: RequestInit = {}
+    ): Promise<{ ok: boolean; status: number; data: unknown; errorMessage: string | null }> => {
+      const { url, anonKey } = getSupabaseRestConfig();
+      if (!url || !anonKey) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          errorMessage: 'Supabase REST configuration is missing.',
+        };
+      }
+      let bearer = await resolveAdminBearer();
+      if (!bearer) {
+        return {
+          ok: false,
+          status: 401,
+          data: null,
+          errorMessage: 'Admin session expired — please sign in again and retry.',
+        };
+      }
+
+      const send = (token: string) =>
+        fetch(`${url}/rest/v1/${path}`, {
+          ...init,
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${token}`,
+            ...(init.headers ?? {}),
+          },
+        });
+
+      let res = await send(bearer.token);
+      if (res.status === 401) {
+        const refreshed = await resolveAdminBearer(true);
+        if (refreshed) {
+          bearer = refreshed;
+          res = await send(bearer.token);
+        }
+      }
+
+      const text = await res.text().catch(() => '');
+      let parsed: unknown = null;
+      if (text) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!res.ok) {
+        const errObj =
+          parsed && typeof parsed === 'object'
+            ? (parsed as { message?: string; error?: string; details?: string; code?: string })
+            : null;
+        const msg =
+          errObj?.message ||
+          errObj?.error ||
+          errObj?.details ||
+          `Request failed (HTTP ${res.status})`;
+        return { ok: false, status: res.status, data: parsed, errorMessage: msg };
+      }
+
+      return { ok: true, status: res.status, data: parsed, errorMessage: null };
+    },
+    [resolveAdminBearer]
+  );
+
+  const restRpc = useCallback(
+    async (fnName: string, params: Record<string, unknown>) => {
+      return restRequest(`rpc/${fnName}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+    },
+    [restRequest]
+  );
+
+  const load = useCallback(
+    async (options?: { preserveMessage?: boolean; silent?: boolean; isPostAction?: boolean }) => {
+      const preserveMessage = Boolean(options?.preserveMessage);
+      const silent = Boolean(options?.silent);
+      const isPostAction = Boolean(options?.isPostAction);
+
+      if (!silent) {
+        setLoading(true);
+      }
+
+      try {
+        const bearer = await resolveAdminBearer();
+        if (!bearer) {
+          const authErr = 'Admin session expired — please sign in again and retry.';
+          setSessions((prev) =>
+            reconcileReloadedSessions(prev, {
+              ok: false,
+              status: 401,
+              error: authErr,
+            }).sessions
+          );
+          if (preserveMessage) {
+            push(authErr, 'error');
+          } else {
+            setMessage({ kind: 'err', text: authErr });
+          }
+          return;
+        }
+
+        const res = await restRequest('upi_payment_sessions?select=*&order=created_at.desc', {
+          method: 'GET',
+        });
+
+        let outcome: ReloadSessionsOutcome;
+        if (!res.ok) {
+          outcome = {
+            ok: false,
+            status: res.status,
+            error: `Load failed: ${res.errorMessage || `HTTP ${res.status}`}`,
+          };
+        } else if (!Array.isArray(res.data)) {
+          outcome = {
+            ok: false,
+            status: res.status,
+            error: 'Load failed: unexpected response format.',
+          };
+        } else {
+          outcome = {
+            ok: true,
+            rows: res.data as UpSession[],
+            authenticated: true,
+            preserveNonEmptyOnEmpty: isPostAction,
+          };
+        }
+
+        let reconciliationError: string | null = null;
+        setSessions((prev) => {
+          const reconciled = reconcileReloadedSessions(prev, outcome);
+          reconciliationError = reconciled.error;
+          return reconciled.sessions;
+        });
+
+        if (reconciliationError) {
+          if (preserveMessage) {
+            push(reconciliationError, 'error');
+          } else {
+            setMessage({ kind: 'err', text: reconciliationError });
+          }
+        } else if (!preserveMessage) {
+          setMessage(null);
+        }
+      } catch (err) {
+        console.error('Fetch failed', err);
+        const errMsg = err instanceof Error ? err.message : 'Failed to load payment sessions.';
+        if (preserveMessage) {
+          push(`Refresh failed: ${errMsg}`, 'error');
+        } else {
+          setMessage({ kind: 'err', text: `Load failed: ${errMsg}` });
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [push, resolveAdminBearer, restRequest]
+  );
+
+  const reloadAfterAction = useCallback(async () => {
+    try {
+      await load({ preserveMessage: true, silent: true, isPostAction: true });
+    } catch (err) {
+      console.error('Post-action refresh failed:', err);
+      push(
+        err instanceof Error ? `Refresh failed: ${err.message}` : 'Refresh failed after action.',
+        'error'
+      );
+    }
+  }, [load, push]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    void load();
+  }, [authLoading, authSession?.userId, load]);
+
   // HTTP POST straight to the /functions/v1 endpoint — the SDK-level
   // transport (supabase.functions.invoke) is bypassed so any remaining
   // 401/403 is observable at the wire level.
@@ -415,22 +633,33 @@ export default function AdminPaymentsTab() {
     fn: string,
     body: unknown
   ): Promise<{ ok: boolean; json: Record<string, unknown> | null; status: number }> => {
-    const bearer = await resolveAdminBearer();
+    let bearer = await resolveAdminBearer();
     if (!bearer) {
       return { ok: false, json: { error: 'Admin session expired — please sign in again and retry.' }, status: 0 };
     }
     adminFnDebug(fn, bearer);
     const baseUrl = (import.meta.env.VITE_SUPABASE_URL || '')
       .replace(/^http:\/\/(?!localhost|127\.0\.0\.1)/i, 'https://');
-    const res = await fetch(`${baseUrl}/functions/v1/${fn}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${bearer.token}`,
-      },
-      body: JSON.stringify(body),
-    });
+    const postWithToken = (token: string) =>
+      fetch(`${baseUrl}/functions/v1/${fn}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+    let res = await postWithToken(bearer.token);
+    if (res.status === 401) {
+      const refreshed = await resolveAdminBearer(true);
+      if (refreshed) {
+        bearer = refreshed;
+        adminFnDebug(fn, bearer);
+        res = await postWithToken(bearer.token);
+      }
+    }
     const json = await res.json().catch(() => null);
     return { ok: res.ok, json, status: res.status };
   };
@@ -441,31 +670,52 @@ export default function AdminPaymentsTab() {
       setMessage({ kind: 'err', text: 'This session has no customer UTR to confirm against.' });
       return;
     }
-    if (!authSession?.token) {
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
       setMessage({ kind: 'err', text: 'Admin session expired — please sign in again and retry.' });
       return;
     }
     setConfirmingId(s.id);
     setMessage(null);
-    const res = await fnPost('upi-manual-confirm', {
-      payment_id: s.id,
-      order_id: s.order_id,
-      bank_ref: bankRef,
-      amount_rupees: Number(s.amount_paise) / 100,
-    });
-    setConfirmingId(null);
-    const json = res.json ?? {};
-    if (json && typeof json.error === 'string' && json.error) {
-      setMessage({ kind: 'err', text: json.error });
-      return;
+    try {
+      const res = await fnPost('upi-manual-confirm', {
+        payment_id: s.id,
+        order_id: s.order_id,
+        bank_ref: bankRef,
+        amount_rupees: Number(s.amount_paise) / 100,
+      });
+      const json = res.json ?? {};
+      if (json && typeof json.error === 'string' && json.error) {
+        setMessage({ kind: 'err', text: json.error });
+        push(json.error, 'error');
+        return;
+      }
+      if (!res.ok) {
+        const errMsg = `Confirmation failed (HTTP ${res.status || 'transport'})`;
+        setMessage({ kind: 'err', text: errMsg });
+        push(errMsg, 'error');
+        return;
+      }
+      const returnedSession =
+        json.session && typeof json.session === 'object'
+          ? (json.session as Partial<UpSession>)
+          : null;
+      setSessions((prev) =>
+        applyConfirmResultToSessions(prev, s, {
+          session: returnedSession,
+          bankRef,
+        })
+      );
+      setMessage({ kind: 'ok', text: `Confirmed ${s.order_id} against UTR ${bankRef}. Order recorded.` });
+      setConfirmTarget(null);
+      await reloadAfterAction();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Confirmation failed unexpectedly.';
+      setMessage({ kind: 'err', text: errMsg });
+      push(errMsg, 'error');
+    } finally {
+      setConfirmingId(null);
     }
-    if (!res.ok) {
-      setMessage({ kind: 'err', text: `Confirmation failed (HTTP ${res.status || 'transport'})` });
-      return;
-    }
-    setMessage({ kind: 'ok', text: `Confirmed ${s.order_id} against UTR ${bankRef}. Order recorded.` });
-    setConfirmTarget(null);
-    void load();
   };
 
   const openReject = (s: UpSession) => {
@@ -478,33 +728,61 @@ export default function AdminPaymentsTab() {
     const remark = rejectRemark.trim();
     if (!rejectTarget) return;
     if (remark.length < 3) {
-      setRejectError('Rejection remark is mandatory (min 3 chars).');
+      const msg = 'Rejection remark is mandatory (min 3 chars).';
+      setRejectError(msg);
+      push(msg, 'error');
       return;
     }
     if (remark.length > 500) {
-      setRejectError('Rejection remark too long (max 500 chars).');
+      const msg = 'Rejection remark too long (max 500 chars).';
+      setRejectError(msg);
+      push(msg, 'error');
       return;
     }
-    if (!authSession?.token) {
-      setRejectError('Admin session expired — please sign in again and retry.');
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
+      const msg = 'Admin session expired — please sign in again and retry.';
+      setRejectError(msg);
+      push(msg, 'error');
       return;
     }
+    const target = rejectTarget;
     setRejecting(true);
     setRejectError(null);
-    const res = await fnPost('upi-reject-payment', { payment_id: rejectTarget.id, remark });
-    setRejecting(false);
-    const json = res.json ?? {};
-    if (json && typeof json.error === 'string' && json.error) {
-      setRejectError(json.error);
-      return;
+    try {
+      const res = await fnPost('upi-reject-payment', { payment_id: target.id, remark });
+      const json = res.json ?? {};
+      if (json && typeof json.error === 'string' && json.error) {
+        setRejectError(json.error);
+        push(json.error, 'error');
+        return;
+      }
+      if (!res.ok) {
+        const errMsg = `Rejection failed (HTTP ${res.status || 'transport'})`;
+        setRejectError(errMsg);
+        push(errMsg, 'error');
+        return;
+      }
+      const returnedSession =
+        json.session && typeof json.session === 'object'
+          ? (json.session as Partial<UpSession>)
+          : null;
+      setSessions((prev) =>
+        applyRejectResultToSessions(prev, target, {
+          session: returnedSession,
+          remark,
+        })
+      );
+      setMessage({ kind: 'ok', text: `Rejected ${target.order_id}: ${remark}` });
+      setRejectTarget(null);
+      await reloadAfterAction();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Rejection failed unexpectedly.';
+      setRejectError(errMsg);
+      push(errMsg, 'error');
+    } finally {
+      setRejecting(false);
     }
-    if (!res.ok) {
-      setRejectError(`Rejection failed (HTTP ${res.status || 'transport'})`);
-      return;
-    }
-    setMessage({ kind: 'ok', text: `Rejected ${rejectTarget.order_id}: ${remark}` });
-    setRejectTarget(null);
-    void load();
   };
 
   const openRevert = (s: UpSession) => {
@@ -520,11 +798,23 @@ export default function AdminPaymentsTab() {
     const effectiveReason = rawReason || 'Approved in error / payment not credited';
 
     if (effectiveReason.length < 3) {
-      setRevertError('Reason for reversion is required (min 3 chars).');
+      const msg = 'Reason for reversion is required (min 3 chars).';
+      setRevertError(msg);
+      push(msg, 'error');
       return;
     }
     if (effectiveReason.length > 500) {
-      setRevertError('Reason too long (max 500 chars).');
+      const msg = 'Reason too long (max 500 chars).';
+      setRevertError(msg);
+      push(msg, 'error');
+      return;
+    }
+
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
+      const msg = 'Admin session expired — please sign in again and retry.';
+      setRevertError(msg);
+      push(msg, 'error');
       return;
     }
 
@@ -541,43 +831,121 @@ export default function AdminPaymentsTab() {
       });
 
       if (edgeRes.ok) {
+        const returnedSession =
+          edgeRes.json?.session && typeof edgeRes.json.session === 'object'
+            ? (edgeRes.json.session as Partial<UpSession>)
+            : null;
+        setSessions((prev) =>
+          applyRevertResultToSessions(prev, s, {
+            session: returnedSession,
+            reason: effectiveReason,
+          })
+        );
         setRevertTarget(null);
         push('Session reverted and wallet balance adjusted successfully', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} reverted and wallet balance adjusted successfully.`,
         });
-        void load();
+        await reloadAfterAction();
         return;
       }
 
       // If Edge Function returned a specific functional error (not 404/transport)
       if (edgeRes.status !== 404 && edgeRes.status !== 0 && edgeRes.json && typeof edgeRes.json.error === 'string') {
         setRevertError(edgeRes.json.error);
+        push(edgeRes.json.error, 'error');
+        return;
+      }
+      if (edgeRes.status === 401 || edgeRes.status === 403) {
+        const msg = `Revert unauthorized (HTTP ${edgeRes.status}). Please sign in again.`;
+        setRevertError(msg);
+        push(msg, 'error');
         return;
       }
 
       // 2. Direct atomic execution fallback: RPC admin_revert_payment_session
-      const { data: rpcData, error: rpcError } = await supabase.rpc('admin_revert_payment_session', {
+      const rpcRes = await restRpc('admin_revert_payment_session', {
         p_payment_id: s.id,
         p_reason: effectiveReason,
       });
+      const rpcData =
+        rpcRes.data && typeof rpcRes.data === 'object'
+          ? (rpcRes.data as { ok?: boolean; status?: string })
+          : null;
 
-      if (!rpcError && rpcData?.ok) {
+      if (rpcRes.ok && rpcData?.ok) {
+        setSessions((prev) =>
+          applyRevertResultToSessions(prev, s, {
+            status: typeof rpcData.status === 'string' ? rpcData.status : 'REVERTED',
+            reason: effectiveReason,
+          })
+        );
         setRevertTarget(null);
         push('Session reverted and wallet balance adjusted successfully', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} reverted and wallet balance adjusted successfully.`,
         });
-        void load();
+        await reloadAfterAction();
+        return;
+      }
+
+      if (
+        !rpcRes.ok &&
+        rpcRes.status !== 404 &&
+        rpcRes.errorMessage &&
+        !/could not find the function|does not exist/i.test(rpcRes.errorMessage)
+      ) {
+        setRevertError(rpcRes.errorMessage);
+        push(rpcRes.errorMessage, 'error');
         return;
       }
 
       // 3. Fallback: For TOPUP sessions, call existing wallet_debit RPC directly
+      const updateSessionAsReverted = async (remarkNote: string) => {
+        const completedAt = new Date().toISOString();
+        let updRes = await restRequest(`upi_payment_sessions?id=eq.${encodeURIComponent(s.id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            status: 'REVERTED',
+            admin_remark: remarkNote,
+            completed_at: completedAt,
+          }),
+        });
+        let appliedStatus = 'REVERTED';
+        if (!updRes.ok) {
+          appliedStatus = 'REJECTED';
+          updRes = await restRequest(`upi_payment_sessions?id=eq.${encodeURIComponent(s.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify({
+              status: 'REJECTED',
+              admin_remark: remarkNote,
+              completed_at: completedAt,
+            }),
+          });
+        }
+        const rows = Array.isArray(updRes.data) ? (updRes.data as UpSession[]) : [];
+        return {
+          ok: updRes.ok,
+          errorMessage: updRes.errorMessage,
+          updatedRow: rows[0] ?? null,
+          appliedStatus,
+          completedAt,
+        };
+      };
+
       if (s.category === 'TOPUP') {
         const amountPaise = Number(s.amount_paise);
-        const { data: balanceAfter, error: debitError } = await supabase.rpc('wallet_debit', {
+        const debitRes = await restRpc('wallet_debit', {
           p_user: s.user_id,
           p_amount: amountPaise,
           p_category: 'REFUND',
@@ -585,100 +953,91 @@ export default function AdminPaymentsTab() {
           p_reference: `Reversal of top-up session ${s.order_id}`,
         });
 
-        if (debitError) {
-          setRevertError(debitError.message || 'Failed to deduct customer wallet balance.');
+        if (!debitRes.ok) {
+          const msg = debitRes.errorMessage || 'Failed to deduct customer wallet balance.';
+          setRevertError(msg);
+          push(msg, 'error');
           return;
         }
+        const balanceAfter = debitRes.data;
 
         // Also decrement monthly_added_amount in wallets table
-        const { data: currentWallet } = await supabase
-          .from('wallets')
-          .select('monthly_added_amount')
-          .eq('user_id', s.user_id)
-          .maybeSingle();
+        const walletRes = await restRequest(
+          `wallets?select=monthly_added_amount&user_id=eq.${encodeURIComponent(s.user_id)}&limit=1`,
+          { method: 'GET' }
+        );
+        const walletRows = Array.isArray(walletRes.data)
+          ? (walletRes.data as Array<{ monthly_added_amount?: number | string | null }>)
+          : [];
+        const currentWallet = walletRows[0] ?? null;
 
         if (currentWallet) {
-          await supabase
-            .from('wallets')
-            .update({
+          await restRequest(`wallets?user_id=eq.${encodeURIComponent(s.user_id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
               monthly_added_amount: Math.max(0, Number(currentWallet.monthly_added_amount || 0) - amountPaise),
               updated_at: new Date().toISOString(),
-            })
-            .eq('user_id', s.user_id);
+            }),
+          });
         }
 
         const remarkNote = `Reverted by Admin: ${effectiveReason}`;
+        const updResult = await updateSessionAsReverted(remarkNote);
 
-        // Update session status: try REVERTED, then REJECTED if check constraint limits
-        let updResult = await supabase
-          .from('upi_payment_sessions')
-          .update({
-            status: 'REVERTED',
-            admin_remark: remarkNote,
-            completed_at: new Date().toISOString(),
-          })
-          .eq('id', s.id);
-
-        if (updResult.error) {
-          updResult = await supabase
-            .from('upi_payment_sessions')
-            .update({
-              status: 'REJECTED',
-              admin_remark: remarkNote,
-              completed_at: new Date().toISOString(),
-            })
-            .eq('id', s.id);
-        }
-
-        if (updResult.error) {
-          setRevertError(`Session status update failed: ${updResult.error.message}`);
+        if (!updResult.ok) {
+          const msg = `Session status update failed: ${updResult.errorMessage || 'Unknown error'}`;
+          setRevertError(msg);
+          push(msg, 'error');
           return;
         }
 
+        setSessions((prev) =>
+          applyRevertResultToSessions(prev, s, {
+            session: updResult.updatedRow,
+            status: updResult.appliedStatus,
+            reason: effectiveReason,
+            completedAt: updResult.completedAt,
+          })
+        );
         setRevertTarget(null);
         push('Session reverted and wallet balance adjusted successfully', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} reverted. Customer balance updated to ₹${(Number(balanceAfter) / 100).toFixed(2)}.`,
         });
-        void load();
+        await reloadAfterAction();
         return;
       }
 
       // For non-topup (voucher) sessions:
       const remarkNote = `Reverted by Admin: ${effectiveReason}`;
-      let updResult = await supabase
-        .from('upi_payment_sessions')
-        .update({
-          status: 'REVERTED',
-          admin_remark: remarkNote,
-          completed_at: new Date().toISOString(),
-        })
-        .eq('id', s.id);
+      const updResult = await updateSessionAsReverted(remarkNote);
 
-      if (updResult.error) {
-        updResult = await supabase
-          .from('upi_payment_sessions')
-          .update({
-            status: 'REJECTED',
-            admin_remark: remarkNote,
-            completed_at: new Date().toISOString(),
-          })
-          .eq('id', s.id);
-      }
-
-      if (updResult.error) {
-        setRevertError(`Session update failed: ${updResult.error.message}`);
+      if (!updResult.ok) {
+        const msg = `Session update failed: ${updResult.errorMessage || 'Unknown error'}`;
+        setRevertError(msg);
+        push(msg, 'error');
         return;
       }
 
+      setSessions((prev) =>
+        applyRevertResultToSessions(prev, s, {
+          session: updResult.updatedRow,
+          status: updResult.appliedStatus,
+          reason: effectiveReason,
+          completedAt: updResult.completedAt,
+        })
+      );
       setRevertTarget(null);
       push('Session reverted and wallet balance adjusted successfully', 'success');
       setMessage({ kind: 'ok', text: `Session ${displayRef(s)} marked as reverted.` });
-      void load();
+      await reloadAfterAction();
     } catch (err) {
       console.error('Revert exception:', err);
-      setRevertError(err instanceof Error ? err.message : 'Reversion failed unexpectedly.');
+      const msg = err instanceof Error ? err.message : 'Reversion failed unexpectedly.';
+      setRevertError(msg);
+      push(msg, 'error');
     } finally {
       setReverting(false);
       setRevertingId(null);
@@ -698,8 +1057,11 @@ export default function AdminPaymentsTab() {
     const rawNote = reopenNote.trim();
     const effectiveNote = rawNote || 'Approved after review';
 
-    if (!authSession?.token) {
-      setReopenError('Admin session expired — please sign in again and retry.');
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
+      const msg = 'Admin session expired — please sign in again and retry.';
+      setReopenError(msg);
+      push(msg, 'error');
       return;
     }
 
@@ -716,120 +1078,166 @@ export default function AdminPaymentsTab() {
       });
 
       if (edgeRes.ok) {
+        const returnedSession =
+          edgeRes.json?.session && typeof edgeRes.json.session === 'object'
+            ? (edgeRes.json.session as Partial<UpSession>)
+            : null;
+        setSessions((prev) =>
+          applyReopenResultToSessions(prev, s, {
+            session: returnedSession,
+            note: effectiveNote,
+          })
+        );
         setReopenTarget(null);
         push('Session approved and processed successfully', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} approved successfully.`,
         });
-        void load();
+        await reloadAfterAction();
         return;
       }
 
       if (edgeRes.status !== 404 && edgeRes.status !== 0 && edgeRes.json && typeof edgeRes.json.error === 'string') {
         setReopenError(edgeRes.json.error);
+        push(edgeRes.json.error, 'error');
         return;
       }
 
       // 2. Direct atomic execution fallback: RPC admin_reopen_payment_session
-      const { data: rpcData, error: rpcError } = await supabase.rpc('admin_reopen_payment_session', {
+      const rpcRes = await restRpc('admin_reopen_payment_session', {
         p_payment_id: s.id,
         p_reason: effectiveNote,
       });
+      const rpcData =
+        rpcRes.data && typeof rpcRes.data === 'object'
+          ? (rpcRes.data as { ok?: boolean; status?: string })
+          : null;
 
-      if (!rpcError && rpcData?.ok) {
+      if (rpcRes.ok && rpcData?.ok) {
+        setSessions((prev) =>
+          applyReopenResultToSessions(prev, s, {
+            status: typeof rpcData.status === 'string' ? rpcData.status : 'CONFIRMED',
+            note: effectiveNote,
+          })
+        );
         setReopenTarget(null);
         push('Session approved and processed successfully', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} approved successfully.`,
         });
-        void load();
+        await reloadAfterAction();
         return;
       }
+
+      const updateSessionAsConfirmed = async () => {
+        const completedAt = new Date().toISOString();
+        let updRes = await restRequest(`upi_payment_sessions?id=eq.${encodeURIComponent(s.id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            status: 'CONFIRMED',
+            admin_remark: effectiveNote,
+            completed_at: completedAt,
+          }),
+        });
+        let appliedStatus = 'CONFIRMED';
+        if (!updRes.ok) {
+          appliedStatus = 'SUCCESS';
+          updRes = await restRequest(`upi_payment_sessions?id=eq.${encodeURIComponent(s.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify({
+              status: 'SUCCESS',
+              admin_remark: effectiveNote,
+              completed_at: completedAt,
+            }),
+          });
+        }
+        const rows = Array.isArray(updRes.data) ? (updRes.data as UpSession[]) : [];
+        return {
+          ok: updRes.ok,
+          errorMessage: updRes.errorMessage,
+          updatedRow: rows[0] ?? null,
+          appliedStatus,
+          completedAt,
+        };
+      };
 
       // 3. Fallback: For TOPUP sessions, call existing wallet_credit RPC directly
       if (s.category === 'TOPUP') {
         const amountPaise = Number(s.amount_paise);
-        const { data: balanceAfter, error: creditError } = await supabase.rpc('wallet_credit', {
+        const creditRes = await restRpc('wallet_credit', {
           p_user: s.user_id,
           p_amount: amountPaise,
           p_reference: `Approved after review: ${s.order_id}`,
           p_order: s.order_id,
         });
 
-        if (creditError) {
-          setReopenError(creditError.message || 'Failed to credit customer wallet balance.');
+        if (!creditRes.ok) {
+          const msg = creditRes.errorMessage || 'Failed to credit customer wallet balance.';
+          setReopenError(msg);
+          push(msg, 'error');
+          return;
+        }
+        const balanceAfter = creditRes.data;
+
+        const updResult = await updateSessionAsConfirmed();
+        if (!updResult.ok) {
+          const msg = `Session update failed: ${updResult.errorMessage || 'Unknown error'}`;
+          setReopenError(msg);
+          push(msg, 'error');
           return;
         }
 
-        // Update session status: try CONFIRMED, then SUCCESS if check constraint limits
-        let updResult = await supabase
-          .from('upi_payment_sessions')
-          .update({
-            status: 'CONFIRMED',
-            admin_remark: effectiveNote,
-            completed_at: new Date().toISOString(),
+        setSessions((prev) =>
+          applyReopenResultToSessions(prev, s, {
+            session: updResult.updatedRow,
+            status: updResult.appliedStatus,
+            note: effectiveNote,
+            completedAt: updResult.completedAt,
           })
-          .eq('id', s.id);
-
-        if (updResult.error) {
-          updResult = await supabase
-            .from('upi_payment_sessions')
-            .update({
-              status: 'SUCCESS',
-              admin_remark: effectiveNote,
-              completed_at: new Date().toISOString(),
-            })
-            .eq('id', s.id);
-        }
-
+        );
         setReopenTarget(null);
         push('Session approved and customer wallet credited', 'success');
         setMessage({
           kind: 'ok',
           text: `Session ${displayRef(s)} approved. Customer balance updated to ₹${(Number(balanceAfter) / 100).toFixed(2)}.`,
         });
-        void load();
+        await reloadAfterAction();
         return;
       }
 
       // For non-topup (voucher) sessions:
-      let updResult = await supabase
-        .from('upi_payment_sessions')
-        .update({
-          status: 'CONFIRMED',
-          admin_remark: effectiveNote,
-          completed_at: new Date().toISOString(),
-        })
-        .eq('id', s.id);
-
-      if (updResult.error) {
-        updResult = await supabase
-          .from('upi_payment_sessions')
-          .update({
-            status: 'SUCCESS',
-            admin_remark: effectiveNote,
-            completed_at: new Date().toISOString(),
-          })
-          .eq('id', s.id);
-      }
-
-      if (updResult.error) {
-        setReopenError(`Session update failed: ${updResult.error.message}`);
+      const updResult = await updateSessionAsConfirmed();
+      if (!updResult.ok) {
+        const msg = `Session update failed: ${updResult.errorMessage || 'Unknown error'}`;
+        setReopenError(msg);
+        push(msg, 'error');
         return;
       }
 
       // Reconcile order & gift cards
       const totalRupees = Number(s.amount_paise) / 100;
-      await supabase.from('orders').insert({
-        user_id: s.user_id,
-        total_amount: totalRupees,
-        status: 'successful',
-        youpi_order_id: s.order_id,
-        youpi_payment_id: s.id,
-        youpi_utr: s.customer_utr || s.bank_ref || null,
-        items: s.items,
+      await restRequest('orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: s.user_id,
+          total_amount: totalRupees,
+          status: 'successful',
+          youpi_order_id: s.order_id,
+          youpi_payment_id: s.id,
+          youpi_utr: s.customer_utr || s.bank_ref || null,
+          items: s.items,
+        }),
       });
 
       const items = Array.isArray(s.items) ? s.items : [];
@@ -862,19 +1270,33 @@ export default function AdminPaymentsTab() {
           };
         });
         try {
-          await supabase.from('purchases').insert(rows);
+          await restRequest('purchases', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(rows),
+          });
         } catch (e) {
           console.warn('Could not insert purchases rows:', e);
         }
       }
 
+      setSessions((prev) =>
+        applyReopenResultToSessions(prev, s, {
+          session: updResult.updatedRow,
+          status: updResult.appliedStatus,
+          note: effectiveNote,
+          completedAt: updResult.completedAt,
+        })
+      );
       setReopenTarget(null);
       push('Session approved and gift card order fulfilled', 'success');
       setMessage({ kind: 'ok', text: `Session ${displayRef(s)} approved and order fulfilled.` });
-      void load();
+      await reloadAfterAction();
     } catch (err) {
       console.error('Re-approval exception:', err);
-      setReopenError(err instanceof Error ? err.message : 'Re-approval failed unexpectedly.');
+      const msg = err instanceof Error ? err.message : 'Re-approval failed unexpectedly.';
+      setReopenError(msg);
+      push(msg, 'error');
     } finally {
       setReopening(false);
       setReopeningId(null);
@@ -966,37 +1388,7 @@ export default function AdminPaymentsTab() {
     });
   }, [sessions, search, inStatusMatch, inDateRange]);
 
-  const stats = useMemo(() => {
-    let confirmedPaise = 0;
-    let pending = 0;
-    let rejected = 0;
-    let reverted = 0;
-    let created = 0;
-    let topups = 0;
-    let topupsConfirmedPaise = 0;
-    for (const s of sessions) {
-      const hasUtr = Boolean((s.customer_utr ?? '').trim());
-      if (!hasUtr && (s.status === 'AWAITING_PAYMENT' || s.status === 'QR_GENERATED' || s.status === 'ACTIVE' || s.status === 'INITIATED' || s.status === 'PENDING_VERIFICATION')) {
-        continue;
-      }
-      if (isLocalToday(s.created_at)) created += 1;
-      if ((s.status === 'SUCCESS' || s.status === 'CONFIRMED' || s.status === 'DELIVERED') && isLocalToday(s.completed_at)) {
-        confirmedPaise += Number(s.amount_paise);
-      }
-      if ((s.status === 'PENDING_VERIFICATION' || s.status === 'INITIATED' || s.status === 'ACTIVE') && hasUtr && isLocalToday(s.created_at)) {
-        pending += 1;
-      }
-      if (s.status === 'REJECTED' && isLocalToday(s.completed_at)) rejected += 1;
-      if (s.status === 'REVERTED' && isLocalToday(s.completed_at)) reverted += 1;
-      if (s.category === 'TOPUP') {
-        if (isLocalToday(s.created_at)) topups += 1;
-        if ((s.status === 'SUCCESS' || s.status === 'CONFIRMED' || s.status === 'DELIVERED') && isLocalToday(s.completed_at)) {
-          topupsConfirmedPaise += Number(s.amount_paise);
-        }
-      }
-    }
-    return { created, confirmedPaise, pending, rejected, reverted, topups, topupsConfirmedPaise };
-  }, [sessions]);
+  const stats = useMemo(() => computeUpiDailyStats(sessions), [sessions]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const currentPage = Math.min(page, pageCount);
@@ -1058,11 +1450,11 @@ export default function AdminPaymentsTab() {
       });
       return;
     }
-    if (!authSession?.token) {
-      setMessage({
-        kind: 'err',
-        text: 'Admin session expired — please sign in again and retry.',
-      });
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
+      const msg = 'Admin session expired — please sign in again and retry.';
+      setMessage({ kind: 'err', text: msg });
+      push(msg, 'error');
       return;
     }
 
@@ -1072,51 +1464,80 @@ export default function AdminPaymentsTab() {
     let successCount = 0;
     let failCount = 0;
     const errors: string[] = [];
+    const succeeded: Array<{ target: UpSession; bankRef: string; session: Partial<UpSession> | null }> = [];
 
-    for (const s of targets) {
-      const bankRef = (s.customer_utr ?? '').trim();
-      const res = await fnPost('upi-manual-confirm', {
-        payment_id: s.id,
-        order_id: s.order_id,
-        bank_ref: bankRef,
-        amount_rupees: Number(s.amount_paise) / 100,
-      });
-      if (res.ok) {
-        successCount++;
-      } else {
-        failCount++;
-        const json = res.json ?? {};
-        const errText = typeof json.error === 'string' ? json.error : `HTTP ${res.status || 'transport'}`;
-        errors.push(`${s.order_id}: ${errText}`);
+    try {
+      for (const s of targets) {
+        const bankRef = (s.customer_utr ?? '').trim();
+        const res = await fnPost('upi-manual-confirm', {
+          payment_id: s.id,
+          order_id: s.order_id,
+          bank_ref: bankRef,
+          amount_rupees: Number(s.amount_paise) / 100,
+        });
+        if (res.ok) {
+          successCount++;
+          const returnedSession =
+            res.json?.session && typeof res.json.session === 'object'
+              ? (res.json.session as Partial<UpSession>)
+              : null;
+          succeeded.push({ target: s, bankRef, session: returnedSession });
+        } else {
+          failCount++;
+          const json = res.json ?? {};
+          const errText = typeof json.error === 'string' ? json.error : `HTTP ${res.status || 'transport'}`;
+          errors.push(`${s.order_id}: ${errText}`);
+        }
       }
-    }
 
-    setBatchBusy(false);
-    setBatchAction(null);
-    clearSelection();
-    void load();
+      if (succeeded.length > 0) {
+        setSessions((prev) => {
+          let next = prev;
+          for (const item of succeeded) {
+            next = applyConfirmResultToSessions(next, item.target, {
+              session: item.session,
+              bankRef: item.bankRef,
+            });
+          }
+          return next;
+        });
+      }
 
-    if (failCount === 0) {
-      setMessage({
-        kind: 'ok',
-        text: `Successfully confirmed ${successCount} session${successCount === 1 ? '' : 's'}.`,
-      });
-    } else {
-      setMessage({
-        kind: successCount > 0 ? 'ok' : 'err',
-        text: `Batch confirm finished: ${successCount} succeeded, ${failCount} failed. ${errors.slice(0, 2).join('; ')}`,
-      });
+      clearSelection();
+
+      if (failCount === 0) {
+        setMessage({
+          kind: 'ok',
+          text: `Successfully confirmed ${successCount} session${successCount === 1 ? '' : 's'}.`,
+        });
+      } else {
+        setMessage({
+          kind: successCount > 0 ? 'ok' : 'err',
+          text: `Batch confirm finished: ${successCount} succeeded, ${failCount} failed. ${errors.slice(0, 2).join('; ')}`,
+        });
+      }
+
+      if (succeeded.length > 0) {
+        await reloadAfterAction();
+      }
+    } finally {
+      setBatchBusy(false);
+      setBatchAction(null);
     }
   };
 
   const handleBatchReject = async () => {
     const remark = batchRejectRemark.trim();
     if (remark.length < 3) {
-      setBatchRejectError('Rejection remark is mandatory (min 3 chars).');
+      const msg = 'Rejection remark is mandatory (min 3 chars).';
+      setBatchRejectError(msg);
+      push(msg, 'error');
       return;
     }
     if (remark.length > 500) {
-      setBatchRejectError('Rejection remark too long (max 500 chars).');
+      const msg = 'Rejection remark too long (max 500 chars).';
+      setBatchRejectError(msg);
+      push(msg, 'error');
       return;
     }
     const targets = sessions.filter(
@@ -1128,8 +1549,11 @@ export default function AdminPaymentsTab() {
       setBatchRejectError('No pending sessions selected to reject.');
       return;
     }
-    if (!authSession?.token) {
-      setBatchRejectError('Admin session expired — please sign in again and retry.');
+    const bearer = await resolveAdminBearer();
+    if (!bearer) {
+      const msg = 'Admin session expired — please sign in again and retry.';
+      setBatchRejectError(msg);
+      push(msg, 'error');
       return;
     }
 
@@ -1139,35 +1563,60 @@ export default function AdminPaymentsTab() {
     let successCount = 0;
     let failCount = 0;
     const errors: string[] = [];
+    const succeeded: Array<{ target: UpSession; session: Partial<UpSession> | null }> = [];
 
-    for (const s of targets) {
-      const res = await fnPost('upi-reject-payment', { payment_id: s.id, remark });
-      if (res.ok) {
-        successCount++;
-      } else {
-        failCount++;
-        const json = res.json ?? {};
-        const errText = typeof json.error === 'string' ? json.error : `HTTP ${res.status || 'transport'}`;
-        errors.push(`${s.order_id}: ${errText}`);
+    try {
+      for (const s of targets) {
+        const res = await fnPost('upi-reject-payment', { payment_id: s.id, remark });
+        if (res.ok) {
+          successCount++;
+          const returnedSession =
+            res.json?.session && typeof res.json.session === 'object'
+              ? (res.json.session as Partial<UpSession>)
+              : null;
+          succeeded.push({ target: s, session: returnedSession });
+        } else {
+          failCount++;
+          const json = res.json ?? {};
+          const errText = typeof json.error === 'string' ? json.error : `HTTP ${res.status || 'transport'}`;
+          errors.push(`${s.order_id}: ${errText}`);
+        }
       }
-    }
 
-    setBatchBusy(false);
-    setBatchAction(null);
-    setBatchRejectOpen(false);
-    clearSelection();
-    void load();
+      if (succeeded.length > 0) {
+        setSessions((prev) => {
+          let next = prev;
+          for (const item of succeeded) {
+            next = applyRejectResultToSessions(next, item.target, {
+              session: item.session,
+              remark,
+            });
+          }
+          return next;
+        });
+      }
 
-    if (failCount === 0) {
-      setMessage({
-        kind: 'ok',
-        text: `Successfully rejected ${successCount} session${successCount === 1 ? '' : 's'}: ${remark}`,
-      });
-    } else {
-      setMessage({
-        kind: successCount > 0 ? 'ok' : 'err',
-        text: `Batch reject finished: ${successCount} succeeded, ${failCount} failed. ${errors.slice(0, 2).join('; ')}`,
-      });
+      setBatchRejectOpen(false);
+      clearSelection();
+
+      if (failCount === 0) {
+        setMessage({
+          kind: 'ok',
+          text: `Successfully rejected ${successCount} session${successCount === 1 ? '' : 's'}: ${remark}`,
+        });
+      } else {
+        setMessage({
+          kind: successCount > 0 ? 'ok' : 'err',
+          text: `Batch reject finished: ${successCount} succeeded, ${failCount} failed. ${errors.slice(0, 2).join('; ')}`,
+        });
+      }
+
+      if (succeeded.length > 0) {
+        await reloadAfterAction();
+      }
+    } finally {
+      setBatchBusy(false);
+      setBatchAction(null);
     }
   };
   const showingFrom = filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
