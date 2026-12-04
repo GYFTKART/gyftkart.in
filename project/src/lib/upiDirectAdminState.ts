@@ -54,11 +54,18 @@ const UNSUBMITTED_PENDING_STATUSES = new Set([
 const CONFIRMED_STATUSES = new Set(['SUCCESS', 'CONFIRMED', 'DELIVERED']);
 const PENDING_REVIEW_STATUSES = new Set(['PENDING_VERIFICATION', 'INITIATED', 'ACTIVE']);
 
+export function hasSessionProofPath(
+  session: Pick<UpiPaymentSession, 'proof_path'>
+): boolean {
+  return Boolean((session.proof_path ?? '').trim());
+}
+
 export function isProofBearingSession(
-  session: Pick<UpiPaymentSession, 'status' | 'customer_utr'>
+  session: Pick<UpiPaymentSession, 'status' | 'customer_utr'> & { proof_path?: string | null }
 ): boolean {
   const hasUtr = Boolean((session.customer_utr ?? '').trim());
-  if (!hasUtr && UNSUBMITTED_PENDING_STATUSES.has(session.status)) {
+  const hasProof = Boolean((session.proof_path ?? '').trim());
+  if (!hasUtr && !hasProof && UNSUBMITTED_PENDING_STATUSES.has(session.status)) {
     return false;
   }
   return true;
@@ -167,6 +174,8 @@ export function applyRevertResultToSessions(
     ...(returned ?? {}),
     id: target.id,
     status: returned?.status || result.status || 'REVERTED',
+    bank_ref:
+      returned && 'bank_ref' in returned ? (returned.bank_ref ?? null) : null,
     admin_remark:
       returned?.admin_remark ?? formatRevertRemark(target.admin_remark, result.reason),
     completed_at: returned?.completed_at ?? completedAt,
@@ -215,6 +224,8 @@ export function applyRejectResultToSessions(
     ...(returned ?? {}),
     id: target.id,
     status: returned?.status || 'REJECTED',
+    bank_ref:
+      returned && 'bank_ref' in returned ? (returned.bank_ref ?? null) : null,
     admin_remark: returned?.admin_remark ?? result.remark,
     completed_at: returned?.completed_at ?? completedAt,
   };

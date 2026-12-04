@@ -10,7 +10,9 @@ import {
   applyRevertResultToSessions,
   computeUpiDailyStats,
   formatRevertRemark,
+  hasSessionProofPath,
   isJwtUsable,
+  isProofBearingSession,
   reconcileReloadedSessions,
 } from '../upiDirectAdminState.ts';
 
@@ -288,5 +290,75 @@ test('AdminPaymentsTab.tsx and upi-revert-payment enforce session sync, authenti
   assert.match(tabSource, /applyRevertResultToSessions/);
   assert.match(tabSource, /preserveMessage:\s*true/);
   assert.match(tabSource, /reloadAfterAction/);
+  assert.match(tabSource, /\/storage\/v1\/object\/sign\/upi-payment-proofs\//);
+  assert.match(tabSource, /hasSessionProofPath/);
+  assert.match(tabSource, /s\.status === 'REVERTED'/);
   assert.match(edgeSource, /CONFIRMED/);
+  assert.match(edgeSource, /bank_ref:\s*null/);
+});
+
+test('hasSessionProofPath and REVERTED transitions (confirm & reject) behave cleanly', () => {
+  assert.equal(hasSessionProofPath({ proof_path: 'user-1/proof.png' }), true);
+  assert.equal(hasSessionProofPath({ proof_path: '  user-1/proof.png  ' }), true);
+  assert.equal(hasSessionProofPath({ proof_path: '   ' }), false);
+  assert.equal(hasSessionProofPath({ proof_path: null }), false);
+
+  assert.equal(
+    isProofBearingSession({ status: 'PENDING_VERIFICATION', customer_utr: null, proof_path: 'user-1/proof.png' }),
+    true
+  );
+  assert.equal(
+    isProofBearingSession({ status: 'REVERTED', customer_utr: null, proof_path: null }),
+    true
+  );
+
+  const reverted = makeSession({
+    id: 'sess-rev-1',
+    status: 'REVERTED',
+    customer_utr: '110033818031',
+    bank_ref: null,
+    proof_path: 'user-1/proof.png',
+    admin_remark: 'Reverted by Admin: Customer requested cancellation',
+    completed_at: REVERTED_AT_ISO,
+    amount_paise: 100000,
+  });
+
+  const beforeStats = computeUpiDailyStats([reverted], NOW);
+  assert.equal(beforeStats.reverted, 1);
+  assert.equal(beforeStats.confirmedPaise, 0);
+  assert.equal(beforeStats.rejected, 0);
+
+  const confirmedFromReverted = applyConfirmResultToSessions([reverted], reverted, {
+    bankRef: '110033818031',
+    completedAt: TODAY_COMPLETED_ISO,
+  });
+  assert.equal(confirmedFromReverted[0].status, 'SUCCESS');
+  assert.equal(confirmedFromReverted[0].bank_ref, '110033818031');
+  const confirmedStats = computeUpiDailyStats(confirmedFromReverted, NOW);
+  assert.equal(confirmedStats.reverted, 0);
+  assert.equal(confirmedStats.confirmedPaise, 100000);
+
+  const rejectedFromReverted = applyRejectResultToSessions([reverted], reverted, {
+    remark: 'Screenshot invalid',
+    completedAt: TODAY_COMPLETED_ISO,
+  });
+  assert.equal(rejectedFromReverted[0].status, 'REJECTED');
+  assert.equal(rejectedFromReverted[0].bank_ref, null);
+  assert.equal(rejectedFromReverted[0].admin_remark, 'Screenshot invalid');
+  const rejectedStats = computeUpiDailyStats(rejectedFromReverted, NOW);
+  assert.equal(rejectedStats.reverted, 0);
+  assert.equal(rejectedStats.rejected, 1);
+
+  const manualConfirmSource = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'supabase', 'functions', 'upi-manual-confirm', 'index.ts'),
+    'utf8'
+  );
+  const rejectSource = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'supabase', 'functions', 'upi-reject-payment', 'index.ts'),
+    'utf8'
+  );
+  assert.match(manualConfirmSource, /allowReverted:\s*true/);
+  assert.match(manualConfirmSource, /ignoreExpiryForProof:\s*true/);
+  assert.match(rejectSource, /'REVERTED'/);
+  assert.match(rejectSource, /bank_ref:\s*null/);
 });

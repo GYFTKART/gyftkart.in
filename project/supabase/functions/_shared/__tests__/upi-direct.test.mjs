@@ -123,6 +123,62 @@ test('decision matrix: pending/expired/terminal paths', () => {
 
   const missing = decideUpiSession({ session: null, claimed: {} });
   assert.equal(missing.action, 'reject');
+
+  const revertedDefault = decideUpiSession({
+    session: { ...baseSession, status: 'REVERTED', customer_utr: '110033818031' },
+    claimed: {},
+  });
+  assert.equal(revertedDefault.action, 'reject');
+  assert.equal(revertedDefault.reason, 'SESSION_REVERTED');
+});
+
+test('decision matrix: manual confirm options allow REVERTED and expired proof-bearing sessions', () => {
+  const pastExpiry = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+  const revertedWithUtr = decideUpiSession({
+    session: {
+      ...baseSession,
+      status: 'REVERTED',
+      customer_utr: '110033818031',
+      expires_at: pastExpiry,
+    },
+    claimed: { order_id: baseSession.order_id },
+    expectedPaise: 49900,
+    allowReverted: true,
+    ignoreExpiryForProof: true,
+  });
+  assert.equal(revertedWithUtr.action, 'pending');
+  assert.equal(revertedWithUtr.reason, 'SESSION_REVERTED');
+
+  const pendingWithScreenshotOnly = decideUpiSession({
+    session: {
+      ...baseSession,
+      status: 'PENDING_VERIFICATION',
+      customer_utr: null,
+      proof_path: 'user-1/proof.png',
+      expires_at: pastExpiry,
+    },
+    claimed: { order_id: baseSession.order_id },
+    expectedPaise: 49900,
+    allowReverted: true,
+    ignoreExpiryForProof: true,
+  });
+  assert.equal(pendingWithScreenshotOnly.action, 'pending');
+  assert.equal(pendingWithScreenshotOnly.reason, 'SESSION_PENDING_VERIFICATION');
+
+  const expiredWithoutProof = decideUpiSession({
+    session: {
+      ...baseSession,
+      status: 'PENDING_VERIFICATION',
+      customer_utr: null,
+      proof_path: null,
+      expires_at: pastExpiry,
+    },
+    claimed: {},
+    allowReverted: true,
+    ignoreExpiryForProof: true,
+  });
+  assert.equal(expiredWithoutProof.action, 'expired');
 });
 
 test('deep link contains exact rupee amount and VPA', () => {

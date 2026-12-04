@@ -25,7 +25,9 @@ import {
   applyReopenResultToSessions,
   applyRevertResultToSessions,
   computeUpiDailyStats,
+  hasSessionProofPath,
   isJwtUsable,
+  isProofBearingSession,
   reconcileReloadedSessions,
   type ReloadSessionsOutcome,
   type UpiPaymentSession,
@@ -913,6 +915,7 @@ export default function AdminPaymentsTab() {
           },
           body: JSON.stringify({
             status: 'REVERTED',
+            bank_ref: null,
             admin_remark: remarkNote,
             completed_at: completedAt,
           }),
@@ -928,6 +931,7 @@ export default function AdminPaymentsTab() {
             },
             body: JSON.stringify({
               status: 'REJECTED',
+              bank_ref: null,
               admin_remark: remarkNote,
               completed_at: completedAt,
             }),
@@ -1304,19 +1308,99 @@ export default function AdminPaymentsTab() {
   };
 
   const openProofPreview = async (s: UpSession) => {
-    if (!s.proof_path) return;
+    const proofPath = (s.proof_path ?? '').trim();
+    if (!proofPath) return;
     setPreviewLoading(true);
     setPreviewError(null);
     setProofPreview(null);
-    const { data, error } = await supabase.storage
-      .from('upi-payment-proofs')
-      .createSignedUrl(s.proof_path, 60);
-    setPreviewLoading(false);
-    if (error || !data?.signedUrl) {
-      setPreviewError(error?.message ?? 'Could not open the screenshot.');
-      return;
+
+    try {
+      let bearer = await resolveAdminBearer();
+      if (!bearer) {
+        const msg = 'Admin session expired — please sign in again and retry.';
+        setPreviewError(msg);
+        push(msg, 'error');
+        return;
+      }
+
+      const { url, anonKey } = getSupabaseRestConfig();
+      const normalizedPath = proofPath.replace(/^\/+/, '');
+      const encodedPath = normalizedPath
+        .split('/')
+        .filter(Boolean)
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+
+      let signedUrl: string | null = null;
+      let restErrMsg: string | null = null;
+
+      if (url && anonKey && encodedPath) {
+        const requestSign = (token: string) =>
+          fetch(`${url}/storage/v1/object/sign/upi-payment-proofs/${encodedPath}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: anonKey,
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ expiresIn: 60 }),
+          });
+
+        let res = await requestSign(bearer.token);
+        if (res.status === 401) {
+          const refreshed = await resolveAdminBearer(true);
+          if (refreshed) {
+            bearer = refreshed;
+            res = await requestSign(bearer.token);
+          }
+        }
+
+        const payload = (await res.json().catch(() => null)) as
+          | { signedURL?: string; signedUrl?: string; error?: string; message?: string }
+          | null;
+
+        if (res.ok && payload) {
+          const rawSigned = payload.signedURL ?? payload.signedUrl ?? '';
+          if (rawSigned) {
+            if (/^https?:\/\//i.test(rawSigned)) {
+              signedUrl = rawSigned;
+            } else if (rawSigned.startsWith('/storage/v1/')) {
+              signedUrl = `${url}${rawSigned}`;
+            } else if (rawSigned.startsWith('/')) {
+              signedUrl = `${url}/storage/v1${rawSigned}`;
+            } else {
+              signedUrl = `${url}/storage/v1/${rawSigned}`;
+            }
+          }
+        } else if (payload) {
+          restErrMsg = payload.message || payload.error || `Failed to load screenshot (HTTP ${res.status})`;
+        } else {
+          restErrMsg = `Failed to load screenshot (HTTP ${res.status})`;
+        }
+      }
+
+      if (!signedUrl) {
+        const { data, error } = await supabase.storage
+          .from('upi-payment-proofs')
+          .createSignedUrl(proofPath, 60);
+        if (!error && data?.signedUrl) {
+          signedUrl = data.signedUrl;
+        } else {
+          const msg = restErrMsg || error?.message || 'Could not open the screenshot.';
+          setPreviewError(msg);
+          push(msg, 'error');
+          return;
+        }
+      }
+
+      setProofPreview({ url: signedUrl, path: proofPath });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not open the screenshot.';
+      setPreviewError(msg);
+      push(msg, 'error');
+    } finally {
+      setPreviewLoading(false);
     }
-    setProofPreview({ url: data.signedUrl, path: s.proof_path });
   };
 
   const inDateRange = useCallback(
@@ -1348,15 +1432,13 @@ export default function AdminPaymentsTab() {
     (s: UpSession) => {
       const status = s.status;
       const hasUtr = Boolean((s.customer_utr ?? '').trim());
+      const hasProof = hasSessionProofPath(s);
 
       if (statusFilter === 'all') {
-        if (!hasUtr && (status === 'AWAITING_PAYMENT' || status === 'QR_GENERATED' || status === 'ACTIVE' || status === 'INITIATED' || status === 'PENDING_VERIFICATION')) {
-          return false;
-        }
-        return true;
+        return isProofBearingSession(s);
       }
       if (statusFilter === 'pending') {
-        return (status === 'PENDING_VERIFICATION' || status === 'INITIATED' || status === 'ACTIVE') && hasUtr;
+        return (status === 'PENDING_VERIFICATION' || status === 'INITIATED' || status === 'ACTIVE') && (hasUtr || hasProof);
       }
       if (statusFilter === 'success') return status === 'SUCCESS' || status === 'CONFIRMED' || status === 'DELIVERED';
       if (statusFilter === 'rejected') return status === 'REJECTED';
@@ -1369,8 +1451,7 @@ export default function AdminPaymentsTab() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sessions.filter((s) => {
-      const hasUtr = Boolean((s.customer_utr ?? '').trim());
-      if (!hasUtr && (s.status === 'AWAITING_PAYMENT' || s.status === 'QR_GENERATED' || s.status === 'ACTIVE' || s.status === 'INITIATED' || s.status === 'PENDING_VERIFICATION')) {
+      if (!isProofBearingSession(s)) {
         return false;
       }
       if (!inStatusMatch(s)) return false;
@@ -2057,12 +2138,15 @@ export default function AdminPaymentsTab() {
                         ) : (
                           <p className="text-[11px] text-slate-400">—</p>
                         )}
-                        {(s.bank_ref || s.status === 'SUCCESS') && (
+                        {(s.status === 'SUCCESS' ||
+                          s.status === 'CONFIRMED' ||
+                          s.status === 'SUCCESS-manual' ||
+                          (Boolean(s.bank_ref) && s.status !== 'REVERTED' && s.status !== 'REJECTED')) && (
                           <p className="mt-0.5 text-[11px] font-semibold text-emerald-700" title={s.bank_ref ? `Bank Ref: ${s.bank_ref}` : undefined}>
                             Approve
                           </p>
                         )}
-                        {s.proof_path && (
+                        {hasSessionProofPath(s) && (
                           <button
                             onClick={() => void openProofPreview(s)}
                             disabled={previewLoading}
@@ -2133,10 +2217,28 @@ export default function AdminPaymentsTab() {
                             </button>
                           </div>
                         ) : s.status === 'REVERTED' ? (
-                          <div className="flex items-center justify-end md:justify-center pr-2">
-                            <span className="inline-block rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
-                              Reverted
-                            </span>
+                          <div className="flex items-center justify-end md:justify-center gap-1.5 pr-2 shrink-0 whitespace-nowrap">
+                            <button
+                              onClick={() => setConfirmTarget(s)}
+                              disabled={confirmingId === s.id || !(s.customer_utr ?? '').trim()}
+                              title={
+                                !(s.customer_utr ?? '').trim()
+                                  ? 'Customer UTR required to confirm'
+                                  : 'Confirm reverted payment session'
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs whitespace-nowrap font-medium text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Confirm
+                            </button>
+                            <button
+                              onClick={() => openReject(s)}
+                              disabled={rejecting && rejectTarget?.id === s.id}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-xs whitespace-nowrap font-medium text-white hover:bg-rose-700 disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              <XCircle className="h-3.5 w-3.5" />
+                              Reject
+                            </button>
                           </div>
                         ) : (
                           <div className="flex items-center justify-end md:justify-center pr-2">

@@ -189,6 +189,7 @@ serve(async (req) => {
       .from('upi_payment_sessions')
       .update({
         status: 'REVERTED',
+        bank_ref: null,
         completed_at: new Date().toISOString(),
         admin_remark: newRemark,
       })
@@ -202,6 +203,7 @@ serve(async (req) => {
         .from('upi_payment_sessions')
         .update({
           status: 'REJECTED',
+          bank_ref: null,
           completed_at: new Date().toISOString(),
           admin_remark: newRemark,
         })

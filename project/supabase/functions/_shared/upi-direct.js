@@ -104,6 +104,8 @@ export function decideUpiSession({
   claimed,
   expectedPaise,
   now = new Date(),
+  allowReverted = false,
+  ignoreExpiryForProof = false,
 }) {
   if (!session) return { action: 'reject', reason: 'SESSION_NOT_FOUND' };
   if (claimed.user_id && claimed.user_id !== session.user_id) {
@@ -120,13 +122,21 @@ export function decideUpiSession({
   }
   const status = String(session.status).toUpperCase();
   if (status === 'SUCCESS') return { action: 'confirm' };
-  if (TERMINAL_STATUSES.includes(status)) {
+  const isAllowedReverted = allowReverted && status === 'REVERTED';
+  if (TERMINAL_STATUSES.includes(status) && !isAllowedReverted) {
     return { action: 'reject', reason: `SESSION_${status}` };
   }
-  if (new Date(session.expires_at).getTime() < now.getTime()) {
+  const hasProof =
+    Boolean(String(session.customer_utr ?? '').trim()) ||
+    Boolean(String(session.proof_path ?? '').trim());
+  const skipExpiry =
+    ignoreExpiryForProof &&
+    hasProof &&
+    (status === 'PENDING_VERIFICATION' || isAllowedReverted);
+  if (!skipExpiry && new Date(session.expires_at).getTime() < now.getTime()) {
     return { action: 'expired', reason: 'SESSION_EXPIRED' };
   }
-  if (OPEN_STATUSES.includes(status)) {
+  if (OPEN_STATUSES.includes(status) || isAllowedReverted) {
     return { action: 'pending', reason: `SESSION_${status}` };
   }
   return { action: 'reject', reason: 'SESSION_UNKNOWN_STATUS' };

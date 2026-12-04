@@ -145,6 +145,8 @@ serve(async (req) => {
       session,
       claimed: { order_id: order_id ?? session?.order_id },
       expectedPaise: Number(expectedPaise),
+      allowReverted: true,
+      ignoreExpiryForProof: true,
     });
     if (decision.action !== 'pending' && decision.action !== 'confirm') {
       return jsonResponse({ error: decision.reason ?? 'Not confirmable' }, 400);
@@ -175,6 +177,7 @@ serve(async (req) => {
                 amount_paise: session.amount_paise,
                 balance_after: existingTx.balance_after,
               },
+              session,
               note: 'already credited',
             },
             200
@@ -192,7 +195,7 @@ serve(async (req) => {
             completed_at: new Date().toISOString(),
           })
           .eq('id', session!.id)
-          .select('id, order_id, user_id, amount_paise, category')
+          .select('*')
           .single();
         if (upd.error) {
           // most likely bank_ref replay (unique index) — surface cleanly
@@ -227,6 +230,7 @@ serve(async (req) => {
             amount_paise: session!.amount_paise,
             balance_after: Number(balanceAfter),
           },
+          session,
         },
         200
       );
@@ -240,7 +244,7 @@ serve(async (req) => {
         .eq('youpi_payment_id', session.id)
         .maybeSingle();
       if (existingOrder) {
-        return jsonResponse({ order: existingOrder, note: 'already confirmed' }, 200);
+        return jsonResponse({ order: existingOrder, session, note: 'already confirmed' }, 200);
       }
     }
 
@@ -269,7 +273,7 @@ serve(async (req) => {
     const { order, err } = await reconcileOrder(admin, session, session!.id);
     if (err) return jsonResponse({ error: err }, 500);
 
-    return jsonResponse({ order }, 200);
+    return jsonResponse({ order, session }, 200);
   } catch (err) {
     console.error('upi-manual-confirm crashed:', err);
     return jsonResponse(

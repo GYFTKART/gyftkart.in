@@ -71,12 +71,13 @@ serve(async (req) => {
       .from('upi_payment_sessions')
       .update({
         status: 'REJECTED',
+        bank_ref: null,
         completed_at: new Date().toISOString(),
         admin_remark: remark,
       })
       .eq('id', body.payment_id)
-      .in('status', ['INITIATED', 'ACTIVE', 'AWAITING_PAYMENT', 'QR_GENERATED', 'PENDING_VERIFICATION'])
-      .select('id')
+      .in('status', ['INITIATED', 'ACTIVE', 'AWAITING_PAYMENT', 'QR_GENERATED', 'PENDING_VERIFICATION', 'REVERTED'])
+      .select('*')
       .single();
     if (upd.error || !upd.data) {
       return jsonResponse(
@@ -91,7 +92,7 @@ serve(async (req) => {
       .update({ status: 'rejected' })
       .eq('youpi_payment_id', body.payment_id);
 
-    return jsonResponse({ ok: true }, 200);
+    return jsonResponse({ ok: true, session: upd.data }, 200);
   } catch (err) {
     console.error('upi-reject-payment crashed:', err);
     return jsonResponse(
